@@ -35,11 +35,25 @@ test("splits each product at its sale rate, reimburses sold FIFO stock, and nets
   assert.deepEqual(before.partners.map(partner => [partner.receipts, partner.stockPaid, partner.expensesPaid, partner.realizedShare]),
     [[90000, 0, 0, 34800], [0, 20000, 5000, 30200]]);
   assert.equal(before.firstBalance, -51200);
+  assert.deepEqual(before.balance, { stock: -16000, profit: -32700, adjustments: -2500, transfers: 0 });
+  assert.deepEqual(before.saleSettlements,
+    [{ orderId: sale.id, date, stock: -16000, profit: -32700, adjustments: 0, total: -48700 }]);
   const withTransfer = { ...fixtures, partnerTransfers: [{ senderId: 1, recipientId: 2, date: "2026-12-01", amount: 51200 }] };
   assert.equal(calculatePartnership(withTransfer, from, through).firstBalance, -51200);
   const nextPeriod = calculatePartnership(withTransfer, "2026-12-01", "2026-12-31");
   assert.equal(nextPeriod.firstBalance, 0);
+  assert.deepEqual(nextPeriod.balance, { ...before.balance, transfers: 51200 });
+  assert.deepEqual(nextPeriod.saleSettlements, before.saleSettlements);
   assert.deepEqual(nextPeriod.products, []);
+});
+
+test("a loss can offset the reimbursement owed to the stock payer", () => {
+  const order = { ...sale, receiptAmount: 8000, lines: [
+    { ...sale.lines[0], purchaseId: 2, unitCost: 10000, firstPartnerShare: 0 },
+  ] };
+  const result = calculatePartnership({ ...fixtures, orders: [order], expenses: [] }, from, through);
+  assert.deepEqual(result.balance, { stock: -10000, profit: 2000, adjustments: 0, transfers: 0 });
+  assert.equal(result.firstBalance, -8000);
 });
 
 test("holds back orders with missing shares or unpaid stock and excludes cancelled receipts", () => {
@@ -171,6 +185,7 @@ test("opening inventory returns historical cost and sale expenses reimburse thei
   }, "2026-10-01", "2026-10-31");
   assert.equal(figures.awaitingStockPayments.size, 0);
   assert.equal(figures.firstBalance, -1700);
+  assert.deepEqual(figures.balance, { stock: -1000, profit: 0, adjustments: -700, transfers: 0 });
   assert.equal(figures.partners[0].realizedShare, 5700);
   assert.deepEqual(figures.partners.map(row => row.stockPaid), [0, 0]);
   assert.deepEqual(figures.partners.map(row => row.expensesPaid), [300, 700]);

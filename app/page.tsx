@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Activity, Archive, BarChart3, Boxes, CalendarDays, Check, Download, Heart, House, LogOut, Plus, Receipt, Settings, ShoppingBag, Sparkles, Users, Wallet, X } from "lucide-react";
-import { calculatePartnership, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
+import { allocate, calculatePartnership, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
 import { calculatePerformance, comparePlatforms, restockSuggestions, performanceTrend } from "@/lib/shop-performance";
 import { budgetPurchases, lastYear, stockoutDays, supplierStats, type WholesalePrice } from "@/lib/shop-planning";
 import { boughtTogether, tiedCapital, purchaseRecovery, previousPeriod, periodSummary } from "@/lib/shop-analytics";
@@ -370,6 +370,12 @@ function PartnersPage({ data, open }: { data: Shop; open: (editor: Editor) => vo
   const names = figures?.partners.map(partner => getMember(data.users, partner.id));
   const sender = figures && figures.partners[figures.firstBalance > 0 ? 1 : 0];
   const recipient = figures && figures.partners[figures.firstBalance > 0 ? 0 : 1];
+  const ordersById = new Map(data.orders.map(order => [order.id, order]));
+  const uncollected = data.orders.filter(order => (order.status === "pending" || order.status === "packed")
+    && order.date <= through && (!order.receiptDate || order.receiptDate > through)).length;
+  const paymentDirection = (amount: number) => amount === 0 || !names ? "—"
+    : amount > 0 ? names[1] + " → " + names[0] : names[0] + " → " + names[1];
+  const paymentCell = (amount: number) => amount === 0 ? "—" : <>{money(Math.abs(amount))}<br /><span className="subtle">{paymentDirection(amount)}</span></>;
   return <>
     <SectionHeader title="Ortaklar" description="Stok alımlarının pay oranlarına göre kârı ve ortaklar arasındaki ödemeleri takip et.">
       <AddButton onClick={() => open({ type: "partner-transfer" })}>Transfer Kaydet</AddButton>
@@ -383,7 +389,17 @@ function PartnersPage({ data, open }: { data: Shop; open: (editor: Editor) => vo
         <Panel title="Ortaklar arası bakiye">
           <p>{figures.firstBalance === 0 ? "Kayıtlı işlemlerde açık bakiye yok."
             : getMember(data.users, sender.id) + ", " + getMember(data.users, recipient.id) + " hesabına " + money(Math.abs(figures.firstBalance)) + " göndermeli."}</p>
-          <p className="subtle">Bakiye, bitiş tarihine kadar kaydedilen tahsilatları, satılan ürünler için ödenen stok maliyetlerini, payı girilen giderleri ve transferleri kapsar.</p>
+          <p className="subtle">{dateLabel(through)} dahil birikimli hesap. Başlangıç tarihi dönem özetini ve transfer listesini filtreler.</p>
+          <Table headers={["Ödeme kalemi", "Yön", "Tutar"]} rows={[
+            ["Stok maliyeti iadesi", paymentDirection(figures.balance.stock), money(Math.abs(figures.balance.stock))],
+            ["Kâr payı ödemesi", paymentDirection(figures.balance.profit), money(Math.abs(figures.balance.profit))],
+            ["Stok ve kâr toplamı", paymentDirection(figures.balance.stock + figures.balance.profit), money(Math.abs(figures.balance.stock + figures.balance.profit))],
+            ["Gider ve hasar/kayıp farkı", paymentDirection(figures.balance.adjustments), money(Math.abs(figures.balance.adjustments))],
+            ["Önceki transferlerin bakiye etkisi", paymentDirection(figures.balance.transfers), money(Math.abs(figures.balance.transfers))],
+            [<strong key="total">Kalan toplam ödeme</strong>, paymentDirection(figures.firstBalance), <strong key="amount">{money(Math.abs(figures.firstBalance))}</strong>],
+          ]} />
+          <p className="subtle">Stok iadesi, tahsilatı alan ortağın diğer ortağa geri vereceği satılmış stok maliyetidir. Kâr payı satıştaki ortaklık oranlarına göre hesaplanır. Önceki transferler toplam borcu azaltır veya ters yönde bakiye oluşturur.</p>
+          {uncollected > 0 && <p className="subtle">{uncollected} satış tahsilat girilince hesaba katılır.</p>}
           {figures.firstBalance !== 0 && <div className="actions">
             <button onClick={() => open({ type: "partner-transfer", senderId: sender.id, amount: Math.abs(figures.firstBalance) })}>Ödemeyi kaydet</button>
           </div>}
@@ -396,6 +412,20 @@ function PartnersPage({ data, open }: { data: Shop; open: (editor: Editor) => vo
             <div className="actions">{data.orders.filter(order => figures.missingShares.has(order.id)).map(order =>
               <button key={order.id} onClick={() => open({ type: "order-detail", order })}>{order.platform} · {order.reference || "#" + order.id}</button>)}</div>
           </div>}
+        </Panel>
+        <Panel title="Satış bazında ödeme hesabı">
+          {figures.saleSettlements.length ? <details className="purchase-details">
+            <summary>{figures.saleSettlements.length} satışın hesabını göster</summary>
+            <p className="subtle">Bitiş tarihine kadar bölüşüme giren satışlar. Kayıtlı ortak transferleri yukarıdaki toplamda hesaba katılır.</p>
+            <Table headers={["Satış", "Hesaba giriş", "Stok iadesi", "Kâr payı", "Sipariş masrafı", "Net ödeme"]}
+              rows={[...figures.saleSettlements].sort((a, b) => b.date.localeCompare(a.date) || b.orderId - a.orderId).map(row => {
+                const order = ordersById.get(row.orderId);
+                return [
+                  order ? <button key={row.orderId} onClick={() => open({ type: "order-detail", order })}>{order.platform} · {order.reference || "#" + row.orderId}</button> : "#" + row.orderId,
+                  dateLabel(row.date), paymentCell(row.stock), paymentCell(row.profit), paymentCell(row.adjustments), paymentCell(row.total),
+                ];
+              })} />
+          </details> : <Empty>Henüz bölüşüme giren satış yok.</Empty>}
         </Panel>
         <Panel title="Dönem özeti">
           <Table headers={["Ortak", "Aldığı tahsilat", "Ödediği stok", "Ödediği gider", "Bölüşülen net kâr payı"]}
@@ -1056,13 +1086,14 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const [platform, setPlatform] = useState<Platform>(orderToEdit?.platform ?? "Dolap");
   const [total, setTotal] = useState("");
   const [saleTotal, setSaleTotal] = useState(orderToEdit ? moneyInput(orderToEdit.gross) : "");
+  const [pricingMode, setPricingMode] = useState<"individual" | "bundle">(orderToEdit ? "bundle" : "individual");
   const [netAfterShipping, setNetAfterShipping] = useState(orderToEdit?.netAfterShipping == null ? "" : moneyInput(orderToEdit.netAfterShipping));
   const [fee, setFee] = useState(orderToEdit ? moneyInput(orderToEdit.platformFee) : "0");
   const [shipping, setShipping] = useState(orderToEdit ? moneyInput(orderToEdit.shipping) : "0");
   const [shippingPayer, setShippingPayer] = useState(String(orderToEdit?.shippingPayerId ?? ""));
   const [packing, setPacking] = useState(() => moneyInput(orderToEdit?.packing ?? defaultPacking(shop)));
   const [paid, setPaid] = useState(false);
-  const usesSaleTotal = !purchase && saleTotal.trim() !== "";
+  const usesSaleTotal = !purchase && pricingMode === "bundle";
   const usesNet = netAfterShipping.trim() !== "";
   const canAddLine = purchaseToEdit
     ? lines.length < 100 && lines.every(line => line.productId) && products.some(product => !lines.some(line => line.productId === String(product.id)))
@@ -1081,8 +1112,21 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const sum = rows.reduce((amount, { line, price }) => amount + Number(line.quantity) * (toMoney(price) || 0), 0);
   const listTotal = rows.reduce((amount, { line, listPrice }) => amount + Number(line.quantity) * (listPrice ?? 0), 0);
   const gross = usesSaleTotal ? toMoney(saleTotal) : sum;
-  const discount = usesSaleTotal ? Math.max(0, listTotal - gross) : rows.reduce((amount, { line, listPrice, price }) =>
-    amount + Number(line.quantity) * Math.max(0, (listPrice ?? 0) - (toMoney(price) || 0)), 0);
+  const originalProducts = orderToEdit ? orderProducts(orderToEdit) : [];
+  const preservesPrices = usesSaleTotal && orderToEdit?.platform === platform && orderToEdit.gross === gross
+    && originalProducts.length === rows.length && rows.every(({ line, product }) =>
+      originalProducts.some(original => original.productId === product?.id && original.quantity === Number(line.quantity)));
+  const canPreviewPrices = !purchase && Number.isSafeInteger(gross) && Number.isSafeInteger(listTotal)
+    && rows.every(({ line, product, price }) => product && /^[1-9]\d*$/.test(line.quantity)
+      && (usesSaleTotal || Number.isSafeInteger(toMoney(price))));
+  const agreedTotals = !canPreviewPrices ? [] : preservesPrices
+    ? rows.map(({ product }) => orderToEdit.lines.reduce((sum, item) =>
+      item.productId === product?.id ? sum + item.agreedPrice * item.quantity : sum, 0))
+    : usesSaleTotal
+      ? allocate(gross, rows.map(({ line, listPrice }) => Number(line.quantity) * (listTotal ? listPrice ?? 0 : 1)))
+      : rows.map(({ line, price }) => Number(line.quantity) * toMoney(price));
+  const discount = agreedTotals.reduce((amount, agreed, i) =>
+    amount + Math.max(0, Number(rows[i].line.quantity) * (rows[i].listPrice ?? 0) - agreed), 0);
   const net = usesNet ? toMoney(netAfterShipping, true) : gross - toMoney(fee) - toMoney(shipping);
   const afterPacking = net - toMoney(packing);
   const expectedReceipt = usesNet ? net + (shippingPayer ? toMoney(shipping) : 0) : gross - toMoney(fee);
@@ -1145,6 +1189,14 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       <p className="subtle">Kalite kontrolü yapıldıysa kusur yokken 0 gir. Ürün satırlarına stoğa aldığın adetleri yaz.</p>
     </details>}
     {!purchase && <label>Sipariş numarası veya referans (isteğe bağlı)<input name="reference" defaultValue={orderToEdit?.reference ?? ""} maxLength={100} /></label>}
+    {!purchase && <label>Fiyat ve indirim yöntemi<select value={pricingMode} onChange={event => {
+      const next = event.target.value as "individual" | "bundle";
+      if (next === "bundle" && !saleTotal.trim() && sum > 0) setSaleTotal(moneyInput(sum));
+      setPricingMode(next);
+    }}>
+      <option value="individual">Her ürünün fiyatını ayrı gir</option>
+      <option value="bundle">Ortak indirim · toplam teklif gir</option>
+    </select></label>}
     {orderToEdit?.receiptDate && <p className="subtle">Kayıtlı tahsilat {money(orderToEdit.receiptAmount ?? 0)}. Tahsilatı Kasa ve Giderler ekranından düzenleyebilirsin.</p>}
     {rows.map(({ line, product, listPrice, price }, index) => (
       <fieldset className="line-editor" key={line.id}>
@@ -1192,10 +1244,19 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       {!opening && paid && <PaymentFields users={shop.users} total={sum} defaultId={user.id} />}
     </> : <>
       <div className="form-row">
-        <label>Toplam satış tutarı (₺)<input inputMode="decimal" maxLength={13} value={saleTotal} onChange={event => setSaleTotal(event.target.value)} placeholder={moneyInput(sum)} /></label>
+        {usesSaleTotal && <label>İndirimli toplam satış tutarı (₺)<input inputMode="decimal" maxLength={13} value={saleTotal} onChange={event => setSaleTotal(event.target.value)} placeholder={moneyInput(listTotal)} required /></label>}
         <label>Kargo ve kesinti sonrası net (₺)<input inputMode="decimal" maxLength={13} value={netAfterShipping} onChange={event => setNetAfterShipping(event.target.value)} placeholder="0,00" /></label>
       </div>
-      <p className="subtle">Teklifin toplamını yazabilir veya ürün fiyatlarıyla devam etmek için alanı boş bırakabilirsin. Net tutarı paketleme düşmeden gir.</p>
+      <p className="subtle">{usesSaleTotal
+        ? "Toplam teklif, her ürünün seçili platformdaki liste tutarı ve adedine göre orantılı bölünür. Tüm liste fiyatları sıfırsa adede göre bölünür."
+        : "İndirimi belirli bir ürüne vermek için o ürünün anlaşılan birim fiyatını değiştir."} Net tutarı paketleme düşmeden gir.</p>
+      {canPreviewPrices && <>
+        {preservesPrices && <p className="subtle">Ürünler, adetler, platform ve toplam aynı olduğu için kayıtlı fiyat dağılımı korunur.</p>}
+        <Table headers={["Ürün", "Liste toplamı", "Satış tutarı", "İndirim"]} rows={rows.map(({ line, product, listPrice }, i) => {
+          const listed = Number(line.quantity) * (listPrice ?? 0);
+          return [product?.name, money(listed), money(agreedTotals[i]), money(Math.max(0, listed - agreedTotals[i]))];
+        })} />
+      </>}
       <details className="purchase-details" open={orderToEdit?.shippingPayerId ? true : undefined}>
         <summary>{usesNet ? "Cepten ödenen kargoyu kaydet" : "Platform kesintisini ve kargoyu ayrı gir"}</summary>
         <div className="form-row">
@@ -1214,7 +1275,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       <div className="form-totals" aria-live="polite">
         <div className="inline"><span>Liste toplamı</span><strong>{money(listTotal)}</strong></div>
         <div className="inline"><span>Brüt satış</span><strong>{Number.isFinite(gross) ? money(gross) : "—"}</strong></div>
-        <div className="inline"><span>İndirim</span><strong>{Number.isFinite(discount) ? money(discount) : "—"}</strong></div>
+        <div className="inline"><span>İndirim</span><strong>{canPreviewPrices ? money(discount) : "—"}</strong></div>
         {(!usesNet || shippingPayer) && <div className="inline"><span>Platformdan beklenen ödeme</span><strong>{Number.isFinite(expectedReceipt) ? money(expectedReceipt) : "—"}</strong></div>}
         <div className="inline"><span>Kargo ve kesinti sonrası net</span><strong>{Number.isFinite(net) ? money(net) : "—"}</strong></div>
         <div className="inline"><span>Paketleme sonrası kalan</span><strong>{Number.isFinite(afterPacking) ? money(afterPacking) : "—"}</strong></div>
@@ -1256,7 +1317,10 @@ function OrderDetail({ order, users, audit, open }: { order: Order; users: Membe
   ];
   return <div className="stack">
     <div className="inline"><p>{order.platform} · {order.reference || "#" + order.id} · {dateLabel(order.date)}</p><span className="pill">{statusLabel[order.status]}</span></div>
-    <Table headers={["Ürün", "Adet", "Liste fiyatı", "Satış fiyatı", "Stok maliyeti"]} rows={order.lines.map(line => [line.productName, line.quantity, money(line.listPrice), money(line.agreedPrice), money(line.cost ?? line.unitCost * line.quantity)])} />
+    <Table headers={["Ürün", "Adet", "Birim liste fiyatı", "Birim satış fiyatı", "Satır indirimi", "Stok maliyeti"]} rows={order.lines.map(line => [
+      line.productName, line.quantity, money(line.listPrice), money(line.agreedPrice),
+      money(Math.max(0, line.listPrice - line.agreedPrice) * line.quantity), money(line.cost ?? line.unitCost * line.quantity),
+    ])} />
     <Table headers={["Ürün / Stok alımı", "Satıştaki ortaklık payı"]} rows={[...shares.values()].map(line => [
       line.productName + " · #" + line.purchaseId,
       line.firstPartnerShare == null

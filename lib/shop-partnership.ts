@@ -128,7 +128,9 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
   const missingShares = new Set<number>();
   const awaitingStockPayments = new Set<number>();
   let excludedReceipts = 0;
-  let firstBalance = 0;
+  // Positive amounts are owed to the first partner, negative amounts to the second.
+  const balance = { stock: 0, profit: 0, adjustments: 0, transfers: 0 };
+  const saleSettlements: { orderId: number; date: string; stock: number; profit: number; adjustments: number; total: number }[] = [];
 
   for (const order of data.orders) {
     const collected = order.receiptDate !== null && order.receiptDate <= through && order.receiptAmount !== null;
@@ -140,7 +142,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
       if (directCosts && order.date <= through && groups.length && groups.every(group => group.share !== null)) {
         const costs = allocate(directCosts, groups.map(group => group.quantity));
         const firstCost = costs.reduce((sum, amount, i) => sum + roundedRatio(amount, groups[i].share!, 100), 0);
-        firstBalance += firstPaid - firstCost;
+        balance.adjustments += firstPaid - firstCost;
         if (inPeriod(order.date)) {
           partners[0].realizedShare -= firstCost;
           partners[1].realizedShare -= directCosts - firstCost;
@@ -187,17 +189,24 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     }
     const eligibleDate = stockPayments.latest > order.receiptDate! ? stockPayments.latest : order.receiptDate!;
     const receipts = allocate(order.receiptAmount! - directCosts, weights);
-    firstBalance += firstPaid;
-    firstBalance += (stockPayments.paid.get(first.id) ?? 0) - (order.recipientId === first.id ? order.receiptAmount! : 0);
+    const firstCollected = order.recipientId === first.id;
+    const stock = (stockPayments.paid.get(first.id) ?? 0) - (firstCollected ? [...costs.values()].reduce((sum, cost) => sum + cost, 0) : 0);
+    const adjustments = firstPaid - (firstCollected ? directCosts : 0);
+    let profit = 0;
     groups.forEach((group, i) => {
-      const profit = receipts[i] - group.cost;
-      const firstShare = roundedRatio(profit, group.share!, 100);
-      firstBalance += firstShare;
+      const groupProfit = receipts[i] - group.cost;
+      const firstShare = roundedRatio(groupProfit, group.share!, 100);
+      const secondShare = groupProfit - firstShare;
+      profit += firstCollected ? -secondShare : firstShare;
       if (inPeriod(eligibleDate)) {
         partners[0].realizedShare += firstShare;
-        partners[1].realizedShare += profit - firstShare;
+        partners[1].realizedShare += secondShare;
       }
     });
+    balance.stock += stock;
+    balance.profit += profit;
+    balance.adjustments += adjustments;
+    saleSettlements.push({ orderId: order.id, date: eligibleDate, stock, profit, adjustments, total: stock + profit + adjustments });
   }
 
   let awaitingLossPayments = 0;
@@ -222,7 +231,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     }
     const payments = reimbursements(purchaseById, costs, through, cumulativeCosts);
     if (!payments) { awaitingLossPayments += 1; continue; }
-    firstBalance += (payments.paid.get(first.id) ?? 0) - firstLoss;
+    balance.adjustments += (payments.paid.get(first.id) ?? 0) - firstLoss;
     const eligibleDate = payments.latest > loss.date ? payments.latest : loss.date;
     if (inPeriod(eligibleDate)) {
       partners[0].realizedShare -= firstLoss;
@@ -238,14 +247,16 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
       continue;
     }
     const firstCost = roundedRatio(expense.amount, expense.firstPartnerShare, 100);
-    firstBalance += (expense.payerId === first.id ? expense.amount : 0) - firstCost;
+    balance.adjustments += (expense.payerId === first.id ? expense.amount : 0) - firstCost;
     if (inPeriod(expense.date)) {
       partners[0].realizedShare -= firstCost;
       partners[1].realizedShare -= expense.amount - firstCost;
     }
   }
   for (const transfer of data.partnerTransfers ?? []) {
-    if (transfer.date <= through) firstBalance += transfer.senderId === first.id ? transfer.amount : -transfer.amount;
+    if (transfer.date <= through) balance.transfers += transfer.senderId === first.id ? transfer.amount : -transfer.amount;
   }
-  return { partners, products: [...products.values()], firstBalance, missingShares, awaitingStockPayments, awaitingLossPayments, excludedReceipts, unassignedExpenses };
+  const firstBalance = balance.stock + balance.profit + balance.adjustments + balance.transfers;
+  return { partners, products: [...products.values()], firstBalance, balance, saleSettlements,
+    missingShares, awaitingStockPayments, awaitingLossPayments, excludedReceipts, unassignedExpenses };
 }
