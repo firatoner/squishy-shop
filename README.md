@@ -51,6 +51,9 @@
 - Satışa **Stok partisi** seçerek belirli bir alımın maliyet ve payını kullanın. Cepten ödenen kargo veya paketlemede ödeyen ortağı seçin. Bu masraf satışa bağlı kasa çıkışı olarak yer alır. Cepten kargo tutarı doğrudan net içinde zaten düşülmüşse beklenen banka ödemesi hesaplanırken geri eklenir.
 - **Eksik Kayıtlar** ekranından payları, bekleyen tahsilatları ve stok ödemelerini tamamlayın. **Son işlemi geri al** düğmesi mağazadaki son işlem size ait ve desteklenen bir kayıt ekleme işlemi olduğunda görünür.
 - Ayarlar → **Kataloğu yönet** ile stoktaki ürünleri paylaşmak için bir bağlantı oluşturun. Bağlantıyı kapatmak veya yenilemek önceki bağlantıyı geçersiz kılar.
+- Satış formunda teklif önizlemesi stok partilerini ve sipariş masraflarını kullanarak ortakların tahmini stok iadesini ve kâr payını gösterir. Ayarlar ekranındaki asgari kâr eşiği uyarı verir. Satış detayında beklenen ve gerçek tahsilat karşılaştırılır.
+- Paketlenmiş satışa ürün bazında iade ekleyin. Satılabilir adet satış partisinin stok miktarına döner. Müşteriye ödenen tutar tahsilat hesabına iade çıkışı olarak yazılır ve ortak hesabından düşer.
+- Ortaklar ekranında bir transferin tamamını veya bir kısmını satışlara bağlayın. Satış başına kalan tutar bağlı transferleri kullanır. Başlıktaki birikimli borç bütün transferleri birer kez sayar. Haftalık hesap özeti seçilen tarihte biten yedi günü gösterir.
 - Raporlarda satış, stok hareketi ve gider için başlangıç ve bitiş tarihini seçip Excel uyumlu CSV alın.
 
 ## Yerel geliştirme ve kontroller

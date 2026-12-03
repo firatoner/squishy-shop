@@ -210,6 +210,16 @@ function mutation(action: string, input: Input) {
         uniqueProducts(list(input.returns, (line) => ({ productId: id(line.productId), quantity: quantity(line.quantity) }), 0));
       return { id: id(input.id), status, date: date(input.date), sellable: input.sellable, returns };
     }
+    case "order-refund": {
+      const lines = uniqueProducts(list(input.lines, line => {
+        const units = quantity(line.quantity);
+        return { productId: id(line.productId), quantity: units,
+          restocked: integer(line.restocked, "Stoğa dönen adet", 0, units), amount: money(line.amount, "İade tutarı") };
+      }));
+      return { id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647), date: date(input.date), lines };
+    }
+    case "minimum-profit":
+      return { amount: money(input.amount, "Asgari kâr") };
     case "order-delete":
       return { id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647) };
     case "receipt":
@@ -221,8 +231,13 @@ function mutation(action: string, input: Input) {
       const senderId = id(input.senderId);
       const recipientId = id(input.recipientId);
       if (senderId === recipientId) fail("Transfer için iki farklı ortak seçin.");
-      return { senderId, recipientId, date: date(input.date), amount: money(input.amount, "Transfer tutarı", 1),
-        note: strings(input.note, "Not", 500, false) };
+      const amount = money(input.amount, "Transfer tutarı", 1);
+      const allocations = input.allocations === undefined ? undefined : list(input.allocations, line => ({
+        orderId: id(line.orderId), amount: money(line.amount, "Satışa ayrılan tutar", 1),
+      }), 0);
+      if (allocations && (new Set(allocations.map(line => line.orderId)).size !== allocations.length ||
+        allocations.reduce((sum, line) => sum + line.amount, 0) > amount)) fail("Tekrarlanan satış veya transferi aşan eşleştirme var.");
+      return { senderId, recipientId, date: date(input.date), amount, allocations, note: strings(input.note, "Not", 500, false) };
     }
     case "partner-transfer-delete":
       return { id: id(input.id) };
@@ -396,8 +411,8 @@ async function exportCsv(url: URL, env: Environment) {
       ...state.expenses.filter((expense) => includes(expense.date)).map((expense) => [
         dateCsv(expense.date), expense.category, moneyCsv(expense.amount), name(expense.payerId), name(expense.actorId), expense.note,
       ]),
-      ...(state.cash ?? []).filter(entry => entry.kind === "sale-cost" && includes(entry.date)).map(entry => [
-        dateCsv(entry.date), "Satış masrafı", moneyCsv(-entry.amount), name(entry.memberId), name(entry.actorId), entry.description,
+      ...(state.cash ?? []).filter(entry => (entry.kind === "sale-cost" || entry.kind === "refund") && includes(entry.date)).map(entry => [
+        dateCsv(entry.date), entry.kind === "refund" ? "Satış iadesi" : "Satış masrafı", moneyCsv(-entry.amount), name(entry.memberId), name(entry.actorId), entry.description,
       ]),
     ];
   }

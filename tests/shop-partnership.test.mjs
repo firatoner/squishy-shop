@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { calculatePartnership } from "../lib/shop-partnership.ts";
+import { estimateQuote } from "../lib/shop-quote.ts";
 import { calculatePerformance, comparePlatforms, restockSuggestions, performanceTrend } from "../lib/shop-performance.ts";
 
 const from = "2026-11-01";
@@ -37,7 +38,7 @@ test("splits each product at its sale rate, reimburses sold FIFO stock, and nets
   assert.equal(before.firstBalance, -51200);
   assert.deepEqual(before.balance, { stock: -16000, profit: -32700, adjustments: -2500, transfers: 0 });
   assert.deepEqual(before.saleSettlements,
-    [{ orderId: sale.id, date, stock: -16000, profit: -32700, adjustments: 0, total: -48700 }]);
+    [{ orderId: sale.id, date, stock: -16000, profit: -32700, adjustments: 0, total: -48700, matched: 0, remaining: -48700 }]);
   const withTransfer = { ...fixtures, partnerTransfers: [{ senderId: 1, recipientId: 2, date: "2026-12-01", amount: 51200 }] };
   assert.equal(calculatePartnership(withTransfer, from, through).firstBalance, -51200);
   const nextPeriod = calculatePartnership(withTransfer, "2026-12-01", "2026-12-31");
@@ -189,4 +190,36 @@ test("opening inventory returns historical cost and sale expenses reimburse thei
   assert.equal(figures.partners[0].realizedShare, 5700);
   assert.deepEqual(figures.partners.map(row => row.stockPaid), [0, 0]);
   assert.deepEqual(figures.partners.map(row => row.expensesPaid), [300, 700]);
+});
+
+test("partial returns reverse only the selected line and transfers match a sale without double counting", () => {
+  const order = { ...sale, recipientId: 1, receiptAmount: 12000, lines: [
+    { ...sale.lines[0], lineId: 1, quantity: 1, unitCost: 2000, agreedPrice: 6000, firstPartnerShare: 50 },
+    { ...sale.lines[0], lineId: 2, productId: 2, purchaseId: 2, quantity: 1, unitCost: 2000, agreedPrice: 6000, firstPartnerShare: 50 },
+  ], refunds: [{ lineId: 1, productId: 1, date: "2026-11-20", quantity: 1, restocked: 1, amount: 6000 }] };
+  const data = { ...fixtures, orders: [order], expenses: [], partnerTransfers: [
+    { senderId: 1, recipientId: 2, amount: 2500, date: "2026-11-21", allocations: [{ orderId: 1, amount: 1500 }] },
+  ] };
+  const before = calculatePartnership(data, from, "2026-11-19");
+  assert.equal(before.firstBalance, -6000);
+  const after = calculatePartnership(data, from, through);
+  assert.equal(after.firstBalance, -1500);
+  assert.equal(after.saleSettlements[0].total, -4000);
+  assert.equal(after.saleSettlements[0].remaining, -2500);
+  assert.deepEqual(after.products.map(row => row.quantity), [0, 1]);
+});
+
+test("offer preview uses the chosen lot for both stock cost and product partnership share", () => {
+  const purchases = [
+    { date: "2026-11-01", payments: [{ payerId: 1, amount: 1500, date }], lines: [
+      { lotId: 1, productId: 1, quantity: 1, usedQuantity: 0, unitCost: 1500, firstPartnerShare: 25 },
+    ] },
+    { date: "2026-11-02", payments: [], openingPayerId: 2, lines: [
+      { lotId: 2, productId: 1, quantity: 1, usedQuantity: 0, unitCost: 2100, firstPartnerShare: 75 },
+    ] },
+  ];
+  const offer = [{ productId: 1, lotId: 2, quantity: 1, agreedTotal: 6000 }];
+  assert.deepEqual(estimateQuote(offer, purchases, 5500, 400, 1),
+    { costTotal: 2100, margin: 3000, stock: [0, 2100], unknownStock: 0, profit: [2250, 750], missingShare: false });
+  assert.equal(estimateQuote([{ ...offer[0], quantity: 2 }], purchases, 5500, 400, 1), null);
 });

@@ -218,5 +218,57 @@ begin
 end;
 $planning$;
 
+do $refund_and_transfer$
+declare
+  actor integer := (select min(id) from squishy_shop.members);
+  partner integer := (select max(id) from squishy_shop.members);
+  product integer;
+  purchase integer;
+  sale integer;
+  movement integer;
+  result jsonb;
+  payload jsonb;
+  revision integer;
+  error_status text;
+begin
+  product := (public.shop_write(actor,'product','{"name":"Refund item","listPrice":6000,"lowThreshold":1}')->>'id')::integer;
+  purchase := (public.shop_write(actor,'purchase',jsonb_build_object('date','2026-11-01','total',4000,'name','Refund lot',
+    'lines',jsonb_build_array(jsonb_build_object('productId',product,'quantity',2,'unitCost',2000,'firstPartnerShare',50)),
+    'payment',jsonb_build_object('date','2026-11-01','payerId',partner)))->>'id')::integer;
+  sale := (public.shop_write(actor,'order',jsonb_build_object('date','2026-11-02','platform','Dolap','reference','QA-refund',
+    'platformFee',0,'shipping',0,'packing',0,
+    'lines',jsonb_build_array(jsonb_build_object('productId',product,'quantity',2,'agreedPrice',6000))))->>'id')::integer;
+  perform public.shop_write(actor,'order-status',jsonb_build_object('id',sale,'status','packed','date','2026-11-02'));
+  perform public.shop_write(actor,'receipt',jsonb_build_object('id',sale,'amount',12000,'date','2026-11-03','recipientId',actor));
+  select o.revision into revision from squishy_shop.orders o where id=sale;
+  payload := jsonb_build_object('id',sale,'revision',revision,'date','2026-11-04',
+    'lines',jsonb_build_array(jsonb_build_object('productId',product,'quantity',1,'restocked',1,'amount',6000)));
+  perform public.shop_write(actor,'order-refund',payload);
+  assert (select remaining from squishy_shop.lots where purchase_id=purchase)=1;
+  assert (select status from squishy_shop.orders where id=sale)='packed';
+  result := public.shop_read('state','{}');
+  assert (result->'orders') @> jsonb_build_array(jsonb_build_object('id',sale,'refunds',jsonb_build_array(
+    jsonb_build_object('productId',product,'date','2026-11-04','restocked',1,'quantity',1,'amount',6000))));
+  assert (result->'cash') @> jsonb_build_array(jsonb_build_object('kind','refund','id',sale,'amount',-6000,'memberId',actor));
+  begin
+    perform public.shop_write(actor,'order-refund',payload);
+    raise exception 'Stale refund repeated';
+  exception when sqlstate 'P0001' then
+    get stacked diagnostics error_status = pg_exception_detail;
+    assert error_status='409';
+  end;
+  movement := (public.shop_partnership_write(actor,'partner-transfer',jsonb_build_object('senderId',actor,'recipientId',partner,
+    'date','2026-11-05','amount',2000,'allocations',jsonb_build_array(jsonb_build_object('orderId',sale,'amount',1250))))->>'id')::integer;
+  assert (public.shop_read('state','{}')->'partnerTransfers') @> jsonb_build_array(jsonb_build_object('id',movement,
+    'allocations',jsonb_build_array(jsonb_build_object('orderId',sale,'amount',1250))));
+  perform public.shop_write(actor,'minimum-profit','{"amount":1500}');
+  assert (public.shop_read('state','{}')->'settings'->>'minimumSaleProfit')::integer=1500;
+  perform public.shop_order_delete(actor,'order-delete',jsonb_build_object('id',sale,'revision',revision+1));
+  assert (select remaining from squishy_shop.lots where purchase_id=purchase)=2;
+  assert not exists(select 1 from squishy_shop.transfer_orders where transfer_id=movement);
+  assert exists(select 1 from squishy_shop.partner_transfers where id=movement);
+end;
+$refund_and_transfer$;
+
 rollback;
 select 'Squishy Shop database fixture passed; fixture rows rolled back.' as result;

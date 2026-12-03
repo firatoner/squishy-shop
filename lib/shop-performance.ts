@@ -1,4 +1,4 @@
-import { calculatePartnership } from "./shop-partnership.ts";
+import { calculatePartnership, refundsByLine, type OrderRefund } from "./shop-partnership.ts";
 
 type PerformanceData = Parameters<typeof calculatePartnership>[0] & {
   products: { id: number; name: string; stock: number }[];
@@ -40,12 +40,14 @@ export function performanceTrend(data: PerformanceData, from: string, through: s
     date: new Date(firstDay + index * bucketDays * dayMs).toISOString().slice(0, 10), gross: 0, profit: 0,
   }));
   for (const order of data.orders) {
-    if (order.date < from || order.date > through || (order.status !== "pending" && order.status !== "packed")) continue;
+    if (order.date < from || order.date > through || !reportable(order)) continue;
     const index = Math.floor((Date.parse(order.date + "T00:00:00Z") - firstDay) / dayMs / bucketDays);
     const gross = order.lines.reduce((sum, line) => sum + line.quantity * line.agreedPrice, 0);
     const cost = order.lines.reduce((sum, line) => sum + line.quantity * line.unitCost, 0);
-    buckets[index].gross += gross;
-    buckets[index].profit += (order.netAfterShipping ?? (gross - order.platformFee - order.shipping)) - order.packing - cost;
+    const returns = refundMetrics(order, through);
+    buckets[index].gross += gross - returns.amount;
+    buckets[index].profit += (order.netAfterShipping ?? (gross - order.platformFee - order.shipping)) - order.packing - cost
+      - returns.amount + returns.restockedCost;
   }
   for (const loss of data.stockLosses ?? []) {
     if (loss.date < from || loss.date > through) continue;
@@ -57,26 +59,46 @@ export function performanceTrend(data: PerformanceData, from: string, through: s
 
 type PlatformOrder = {
   platform: string; date: string; status: string; gross: number; platformFee: number; shipping: number;
-  packing: number; cost: number; netAfterShipping?: number | null; lines: { quantity: number }[];
+  packing: number; cost: number; netAfterShipping?: number | null; refunds?: OrderRefund[];
+  lines: { lineId?: number; quantity: number; unitCost?: number }[];
 };
+
+export function reportable(order: { status: string; refunds?: OrderRefund[] }) {
+  return order.status === "pending" || order.status === "packed" || (order.status === "returned" && !!order.refunds?.length);
+}
+
+function refundMetrics(order: Pick<PlatformOrder, "lines" | "refunds">, through: string) {
+  const refunds = refundsByLine(order.refunds, through);
+  return order.lines.reduce<{ quantity: number; amount: number; restockedCost: number }>((totals, line) => {
+    const refund = refunds.get(line.lineId ?? 0);
+    return {
+      quantity: totals.quantity + line.quantity - (refund?.quantity ?? 0),
+      amount: totals.amount + (refund?.amount ?? 0),
+      restockedCost: totals.restockedCost + (refund?.restocked ?? 0) * (line.unitCost ?? 0),
+    };
+  }, { quantity: 0, amount: 0, restockedCost: 0 });
+}
 
 export function comparePlatforms(orders: PlatformOrder[], from: string, through: string) {
   return ["Dolap", "Gardrops"].map(platform => {
     const period = orders.filter(order => order.platform === platform && order.date >= from && order.date <= through);
-    const active = period.filter(order => order.status === "pending" || order.status === "packed");
-    const gross = active.reduce((sum, order) => sum + order.gross, 0);
-    const deductions = active.reduce((sum, order) =>
+    const report = period.filter(reportable);
+    const metrics = report.map(order => ({ order, ...refundMetrics(order, through) }));
+    const activeCount = metrics.filter(row => row.quantity > 0 || !row.order.refunds?.length).length;
+    const gross = metrics.reduce((sum, row) => sum + row.order.gross - row.amount, 0);
+    const deductions = report.reduce((sum, order) =>
       sum + (order.netAfterShipping == null ? order.platformFee + order.shipping : order.gross - order.netAfterShipping), 0);
-    const packing = active.reduce((sum, order) => sum + order.packing, 0);
-    const cost = active.reduce((sum, order) => sum + order.cost, 0);
+    const packing = report.reduce((sum, order) => sum + order.packing, 0);
+    const cost = metrics.reduce((sum, row) => sum + row.order.cost - row.restockedCost, 0);
     const profit = gross - deductions - packing - cost;
     return {
-      platform, orders: active.length, quantity: active.reduce((sum, order) => sum + order.lines.reduce((count, line) => count + line.quantity, 0), 0),
+      platform, orders: activeCount, quantity: metrics.reduce((sum, row) => sum + row.quantity, 0),
       gross, deductions, packing, cost, profit,
-      averageBasket: active.length ? Math.round(gross / active.length) : null,
+      averageBasket: activeCount ? Math.round(gross / activeCount) : null,
       margin: gross > 0 ? profit / gross * 100 : null,
       cancelled: period.filter(order => order.status === "cancelled").length,
-      returned: period.filter(order => order.status === "returned").length,
+      returned: period.filter(order => order.status === "returned" && !order.refunds?.length).length
+        + metrics.filter(row => row.quantity === 0 && row.order.refunds?.length).length,
     };
   });
 }
@@ -92,8 +114,10 @@ export function restockSuggestions(
   const from = start.toISOString().slice(0, 10);
   const sold = new Map<number, number>();
   for (const order of data.orders) {
-    if (order.date < from || order.date > today || (order.status !== "pending" && order.status !== "packed")) continue;
-    for (const line of order.lines) sold.set(line.productId, (sold.get(line.productId) ?? 0) + line.quantity);
+    if (order.date < from || order.date > today || !reportable(order)) continue;
+    const refunds = refundsByLine(order.refunds, today);
+    for (const line of order.lines) sold.set(line.productId,
+      (sold.get(line.productId) ?? 0) + line.quantity - (refunds.get(line.lineId ?? 0)?.quantity ?? 0));
   }
   return data.products.map(product => {
     const quantity = sold.get(product.id) ?? 0;

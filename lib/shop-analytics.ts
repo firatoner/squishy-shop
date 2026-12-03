@@ -1,19 +1,19 @@
-import { allocate, type PurchasePayment, type StockLoss } from "./shop-partnership.ts";
-import { comparePlatforms } from "./shop-performance.ts";
+import { allocate, refundsByLine, type PurchasePayment, type StockLoss } from "./shop-partnership.ts";
+import { comparePlatforms, reportable } from "./shop-performance.ts";
 
 type AnalysisOrder = Omit<Parameters<typeof comparePlatforms>[0][number], "lines"> & {
   id: number; shippingPayerId?: number | null; receiptDate: string | null; receiptAmount: number | null;
-  lines: { productId: number; productName: string; purchaseId: number; quantity: number; agreedPrice: number; unitCost: number }[];
+  lines: { lineId?: number; productId: number; productName: string; purchaseId: number; quantity: number; agreedPrice: number; unitCost: number }[];
 };
 type AnalysisPurchase = {
   id: number; name: string; date: string; total: number; openingPayerId?: number | null; paymentDate: string | null; payments: PurchasePayment[];
-  lines: { productId: number; quantity: number; usedQuantity: number; unitCost: number }[];
+  lines: { lineId?: number; productId: number; quantity: number; usedQuantity: number; unitCost: number }[];
 };
 type AnalysisData = {
   products: { id: number; name: string }[]; orders: AnalysisOrder[]; purchases: AnalysisPurchase[];
   cash: { kind: string; date: string; amount: number }[]; stockLosses?: StockLoss[];
 };
-const active = (order: AnalysisOrder) => order.status === "pending" || order.status === "packed";
+const active = reportable;
 const inPeriod = (date: string, from: string, through: string) => date >= from && date <= through;
 
 export function boughtTogether(data: Pick<AnalysisData, "orders" | "products">, from: string, through: string) {
@@ -21,7 +21,8 @@ export function boughtTogether(data: Pick<AnalysisData, "orders" | "products">, 
   const orders = data.orders.filter(order => active(order) && inPeriod(order.date, from, through));
   const pairs = new Map<string, { firstId: number; secondId: number; firstName: string; secondName: string; orders: number; share: number }>();
   for (const order of orders) {
-    const ids = [...new Set(order.lines.map(line => line.productId))].sort((a, b) => a - b);
+    const refunds = refundsByLine(order.refunds, through);
+    const ids = [...new Set(order.lines.filter(line => line.quantity > (refunds.get(line.lineId ?? 0)?.quantity ?? 0)).map(line => line.productId))].sort((a, b) => a - b);
     for (let first = 0; first < ids.length; first++) {
       for (let second = first + 1; second < ids.length; second++) {
         const firstId = ids[first];
@@ -73,6 +74,7 @@ export function purchaseRecovery(data: Pick<AnalysisData, "purchases" | "orders"
     }];
   }));
   for (const order of data.orders.filter(active)) {
+    const refunds = refundsByLine(order.refunds);
     const weights = order.lines.map(line => line.quantity * line.agreedPrice);
     const hasGross = weights.some(weight => weight > 0);
     const net = order.receiptAmount === null || order.receiptDate === null ? 0
@@ -80,7 +82,11 @@ export function purchaseRecovery(data: Pick<AnalysisData, "purchases" | "orders"
     const portions = allocate(net, hasGross ? weights : order.lines.map(line => line.quantity));
     order.lines.forEach((line, index) => {
       const purchase = rows.get(line.purchaseId);
-      if (purchase) { purchase.collectedNet += portions[index]; purchase.soldQuantity += line.quantity; }
+      const refund = refunds.get(line.lineId ?? 0);
+      if (purchase) {
+        purchase.collectedNet += portions[index] - (refund?.amount ?? 0);
+        purchase.soldQuantity += line.quantity - (refund?.quantity ?? 0);
+      }
     });
   }
   for (const loss of data.stockLosses ?? []) {
@@ -118,6 +124,6 @@ export function periodSummary(data: Pick<AnalysisData, "orders" | "cash" | "stoc
     profit: platforms.reduce((sum, platform) => sum + platform.profit, 0) - lossCost,
     averageBasket: orders ? Math.round(gross / orders) : 0,
     returnRate: totalOrders ? returns / totalOrders * 100 : 0, returns, cancelled, lossCost,
-    collected: data.cash.filter(movement => movement.kind === "receipt" && inPeriod(movement.date, from, through)).reduce((sum, movement) => sum + movement.amount, 0),
+    collected: data.cash.filter(movement => (movement.kind === "receipt" || movement.kind === "refund") && inPeriod(movement.date, from, through)).reduce((sum, movement) => sum + movement.amount, 0),
   };
 }

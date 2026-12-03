@@ -1,4 +1,5 @@
 type SaleLine = {
+  lineId?: number;
   productId: number;
   productName: string;
   purchaseId: number;
@@ -9,7 +10,9 @@ type SaleLine = {
   firstPartnerShare: number | null;
 };
 
+export type OrderRefund = { lineId: number; productId: number; date: string; quantity: number; restocked: number; amount: number };
 type Sale = {
+  refunds?: OrderRefund[];
   id: number;
   date: string;
   status: string;
@@ -25,7 +28,7 @@ type Sale = {
   lines: SaleLine[];
 };
 
-export type PartnerTransfer = { id: number; senderId: number; recipientId: number; date: string; amount: number; note: string };
+export type PartnerTransfer = { id: number; senderId: number; recipientId: number; date: string; amount: number; note: string; allocations?: { orderId: number; amount: number }[] };
 export type PurchasePayment = { payerId: number; amount: number; date: string };
 export type StockLoss = { id: number; productId: number; productName: string; quantity: number; date: string; reason: string; note: string;
   lines: { purchaseId: number; quantity: number; unitCost: number; firstPartnerShare: number | null }[] };
@@ -60,7 +63,17 @@ export function allocate(amount: number, weights: number[]) {
   });
 }
 
-function productGroups(lines: SaleLine[]) {
+export function refundsByLine(refunds: OrderRefund[] = [], through = "9999-12-31") {
+  const totals = new Map<number, { quantity: number; restocked: number; amount: number }>();
+  for (const refund of refunds) {
+    if (refund.date > through) continue;
+    const previous = totals.get(refund.lineId) ?? { quantity: 0, restocked: 0, amount: 0 };
+    totals.set(refund.lineId, { quantity: previous.quantity + refund.quantity, restocked: previous.restocked + refund.restocked, amount: previous.amount + refund.amount });
+  }
+  return totals;
+}
+
+function productGroups(lines: SaleLine[], refunds: Map<number, { quantity: number; restocked: number; amount: number }>) {
   const groups = new Map<string, SaleLine[]>();
   for (const line of lines) {
     const key = line.productId + ":" + line.firstPartnerShare;
@@ -74,8 +87,9 @@ function productGroups(lines: SaleLine[]) {
       productId: product.productId, productName: product.productName, share: product.firstPartnerShare ?? null,
       quantity: group.reduce((sum, line) => sum + line.quantity, 0),
       gross: group.reduce((sum, line) => sum + line.agreedPrice * line.quantity, 0),
-      cost: group.reduce((sum, line) => sum + line.unitCost * line.quantity, 0),
-      lots: group,
+      cost: group.reduce((sum, line) => sum + line.unitCost * (line.quantity - (refunds.get(line.lineId ?? 0)?.restocked ?? 0)), 0),
+      returned: group.reduce((sum, line) => sum + (refunds.get(line.lineId ?? 0)?.quantity ?? 0), 0),
+      refund: group.reduce((sum, line) => sum + (refunds.get(line.lineId ?? 0)?.amount ?? 0), 0),
     };
   });
 }
@@ -130,14 +144,22 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
   let excludedReceipts = 0;
   // Positive amounts are owed to the first partner, negative amounts to the second.
   const balance = { stock: 0, profit: 0, adjustments: 0, transfers: 0 };
-  const saleSettlements: { orderId: number; date: string; stock: number; profit: number; adjustments: number; total: number }[] = [];
+  const saleSettlements: { orderId: number; date: string; stock: number; profit: number; adjustments: number; total: number; matched: number; remaining: number }[] = [];
+  const matchedByOrder = new Map<number, number>();
+  for (const transfer of data.partnerTransfers ?? []) {
+    if (transfer.date > through) continue;
+    const direction = transfer.senderId === first.id ? 1 : -1;
+    balance.transfers += direction * transfer.amount;
+    for (const link of transfer.allocations ?? []) matchedByOrder.set(link.orderId, (matchedByOrder.get(link.orderId) ?? 0) + direction * link.amount);
+  }
 
   for (const order of data.orders) {
     const collected = order.receiptDate !== null && order.receiptDate <= through && order.receiptAmount !== null;
-    const groups = productGroups(order.lines);
+    const refunds = refundsByLine(order.refunds, through);
+    const groups = productGroups(order.lines, refunds);
     const directCosts = (order.shippingPayerId != null ? order.shipping : 0) + (order.packingPayerId != null ? order.packing : 0);
     const firstPaid = (order.shippingPayerId === first.id ? order.shipping : 0) + (order.packingPayerId === first.id ? order.packing : 0);
-    if (order.status === "returned" || order.status === "cancelled") {
+    if ((order.status === "returned" && !order.refunds?.length) || order.status === "cancelled") {
       if (collected) excludedReceipts += order.receiptAmount!;
       if (directCosts && order.date <= through && groups.length && groups.every(group => group.share !== null)) {
         const costs = allocate(directCosts, groups.map(group => group.quantity));
@@ -162,9 +184,9 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
       const fees = allocate(deductions + order.packing, weights);
       groups.forEach((group, i) => {
         const product = products.get(group.productId) ?? { productId: group.productId, name: group.productName, quantity: 0, gross: 0, profit: 0, lossCost: 0, firstProfit: 0, secondProfit: 0, unassigned: 0 };
-        const profit = group.gross - fees[i] - group.cost;
-        product.quantity += group.quantity;
-        product.gross += group.gross;
+        const profit = group.gross - group.refund - fees[i] - group.cost;
+        product.quantity += group.quantity - group.returned;
+        product.gross += group.gross - group.refund;
         product.profit += profit;
         if (group.share === null) product.unassigned += 1;
         else {
@@ -179,8 +201,8 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     if (!collected || missing) continue;
     const costs = new Map<number, number>();
     for (const line of order.lines) {
-      if (line.unitCost === 0) continue;
-      costs.set(line.purchaseId, (costs.get(line.purchaseId) ?? 0) + line.unitCost * line.quantity);
+      const cost = line.unitCost * (line.quantity - (refunds.get(line.lineId ?? 0)?.restocked ?? 0));
+      if (cost) costs.set(line.purchaseId, (costs.get(line.purchaseId) ?? 0) + cost);
     }
     const stockPayments = reimbursements(purchaseById, costs, through, cumulativeCosts);
     if (!stockPayments) {
@@ -194,7 +216,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     const adjustments = firstPaid - (firstCollected ? directCosts : 0);
     let profit = 0;
     groups.forEach((group, i) => {
-      const groupProfit = receipts[i] - group.cost;
+      const groupProfit = receipts[i] - group.refund - group.cost;
       const firstShare = roundedRatio(groupProfit, group.share!, 100);
       const secondShare = groupProfit - firstShare;
       profit += firstCollected ? -secondShare : firstShare;
@@ -206,7 +228,9 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     balance.stock += stock;
     balance.profit += profit;
     balance.adjustments += adjustments;
-    saleSettlements.push({ orderId: order.id, date: eligibleDate, stock, profit, adjustments, total: stock + profit + adjustments });
+    const total = stock + profit + adjustments;
+    const matched = matchedByOrder.get(order.id) ?? 0;
+    saleSettlements.push({ orderId: order.id, date: eligibleDate, stock, profit, adjustments, total, matched, remaining: total + matched });
   }
 
   let awaitingLossPayments = 0;
@@ -252,9 +276,6 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
       partners[0].realizedShare -= firstCost;
       partners[1].realizedShare -= expense.amount - firstCost;
     }
-  }
-  for (const transfer of data.partnerTransfers ?? []) {
-    if (transfer.date <= through) balance.transfers += transfer.senderId === first.id ? transfer.amount : -transfer.amount;
   }
   const firstBalance = balance.stock + balance.profit + balance.adjustments + balance.transfers;
   return { partners, products: [...products.values()], firstBalance, balance, saleSettlements,
