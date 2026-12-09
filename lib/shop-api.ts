@@ -133,10 +133,14 @@ function mutation(action: string, input: Input) {
         lowThreshold: integer(input.lowThreshold, "Düşük stok eşiği", 0, 100_000) };
     }
     case "purchase":
+    case "purchase-by-owner":
+    case "purchase-edit-by-owner":
     case "purchase-edit": {
+      const editing = action === "purchase-edit" || action === "purchase-edit-by-owner";
       const lines = list(input.lines, line => ({
         productId: id(line.productId), quantity: quantity(line.quantity), unitCost: money(line.unitCost, "Birim maliyet"),
-        lotId: action === "purchase-edit" && line.lotId !== undefined ? id(line.lotId) : undefined,
+        lotId: editing && line.lotId !== undefined ? id(line.lotId) : undefined,
+        ownerId: line.ownerId == null ? line.ownerId : id(line.ownerId),
         firstPartnerShare: line.firstPartnerShare === undefined ? undefined : partnerShare(line.firstPartnerShare),
       }));
       const total = money(input.total, "Koli toplamı", 1);
@@ -148,7 +152,7 @@ function mutation(action: string, input: Input) {
       const purchase = { name: strings(input.name, "Koli adı", 120), date: delivery, total, lines, openingPayerId, orderedOn,
         supplier: input.supplier == null ? input.supplier : strings(input.supplier, "Tedarikçi", 120, false) || null,
         rejectedUnits: input.rejectedUnits == null ? input.rejectedUnits : integer(input.rejectedUnits, "Kusurlu adet", 0, 100_000) };
-      if (action === "purchase-edit") {
+      if (editing) {
         const lotIds = lines.flatMap(line => line.lotId === undefined ? [] : [line.lotId]);
         if (new Set(lotIds).size !== lotIds.length) fail("Her alım satırını bir kez gönderin.");
         return { ...purchase, id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647) };
@@ -179,6 +183,7 @@ function mutation(action: string, input: Input) {
       return { id: id(input.id), direction: input.direction, quantity: quantity(input.quantity), date: date(input.date), note: strings(input.note, "Not", 500, false) };
     case "order":
     case "order-personal":
+    case "order-by-seller":
     case "order-edit": {
       const platform = input.platform;
       if (platform !== "Dolap" && platform !== "Gardrops") fail("Dolap veya Gardrops seçin.");
@@ -196,7 +201,8 @@ function mutation(action: string, input: Input) {
       if (netAfterShipping !== undefined && netAfterShipping + shipping > gross) fail("Net tutar ve cepten ödenen kargo satış toplamını aşamaz.");
       const packing = money(input.packing, "Paketleme");
       const payer = (value: unknown, amount: number) => !amount ? null : value == null ? value : id(value);
-      return { platform, date: date(input.date), shippingPayerId: payer(input.shippingPayerId, shipping),
+      return { platform, date: date(input.date), sellerId: action === "order-by-seller" ? id(input.sellerId) : undefined,
+        shippingPayerId: payer(input.shippingPayerId, shipping),
         packingPayerId: payer(input.packingPayerId, packing), reference: strings(input.reference, "Sipariş numarası", 120, false), lines, saleTotal, netAfterShipping,
         id: action === "order-edit" ? id(input.id) : undefined,
         revision: action === "order-edit" ? integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647) : undefined,

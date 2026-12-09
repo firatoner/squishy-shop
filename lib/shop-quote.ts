@@ -1,10 +1,10 @@
 import { allocate, type PurchasePayment } from "./shop-partnership.ts";
 
-type Lot = { lotId: number; productId: number; quantity: number; usedQuantity: number; unitCost: number; firstPartnerShare: number | null };
+type Lot = { lotId: number; productId: number; quantity: number; usedQuantity: number; unitCost: number; firstPartnerShare: number | null; ownerId?: number | null };
 type Purchase = { date: string; lines: Lot[]; payments: PurchasePayment[]; openingPayerId?: number | null };
 type QuoteLine = { productId: number; lotId?: number; quantity: number; agreedTotal: number };
 
-export function estimateQuote(lines: QuoteLine[], purchases: Purchase[], net: number, packing: number, firstId: number, shareOverride?: number) {
+export function estimateQuote(lines: QuoteLine[], purchases: Purchase[], net: number, packing: number, firstId: number, shareOverride?: number, sellerId?: number) {
   const groups = new Map<string, { quantity: number; gross: number; cost: number; share: number | null }>();
   const stock = [0, 0];
   let unknownStock = 0;
@@ -21,7 +21,8 @@ export function estimateQuote(lines: QuoteLine[], purchases: Purchase[], net: nu
       if (!used) continue;
       const extra = Math.min(remainder, used);
       const cost = used * lot.unitCost;
-      const share = shareOverride ?? lot.firstPartnerShare;
+      const share = shareOverride ?? (lot.ownerId == null || sellerId == null ? lot.firstPartnerShare
+        : lot.ownerId !== sellerId ? 50 : sellerId === firstId ? 100 : 0);
       const key = line.productId + ":" + share;
       const group = groups.get(key) ?? { quantity: 0, gross: 0, cost: 0, share };
       group.quantity += used;

@@ -18,7 +18,7 @@ type Purchase = {
   openingPayerId?: number | null; supplier?: string | null; orderedOn?: string | null; rejectedUnits?: number | null;
   payments: PurchasePayment[];
   lines: { lotId: number; productId: number; productName: string; quantity: number; unitCost: number;
-    usedQuantity: number; hasSalesHistory: boolean; firstPartnerShare: number | null }[];
+    usedQuantity: number; hasSalesHistory: boolean; firstPartnerShare: number | null; ownerId?: number | null }[];
 };
 type OrderStatus = "pending" | "packed" | "cancelled" | "returned";
 type Order = {
@@ -26,6 +26,7 @@ type Order = {
   gross: number; discount: number; platformFee: number; shipping: number; packing: number; cost: number;
   netAfterShipping?: number | null;
   personalSellerId?: number;
+  sellerId?: number;
   shippingPayerId?: number | null; packingPayerId?: number | null;
   expectedReceipt: number; profit: number; actorId: number; receiptDate: string | null; receiptAmount: number | null;
   recipientId: number | null; returnSellable?: boolean | null; returnLines?: { productId: number; quantity: number }[];
@@ -313,9 +314,9 @@ function StockPage({ data, open }: { data: Shop; open: (editor: Editor) => void 
               purchase.rejectedUnits != null && purchase.rejectedUnits + " kusurlu adet",
               purchase.openingPayerId && "Ödeyen " + getMember(data.users, purchase.openingPayerId)].filter(Boolean).join(" · ")}
           </p>}
-          <Table headers={["Ürün", "Alınan adet", "Kalan adet", "Birim maliyet", "Toplam", "Kâr payı"]} rows={purchase.lines.map(line => [
+          <Table headers={["Ürün", "Alınan adet", "Kalan adet", "Birim maliyet", "Toplam", "Mal sahibi / paylaşım"]} rows={purchase.lines.map(line => [
             line.productName, line.quantity, line.quantity - (line.usedQuantity ?? 0), money(line.unitCost), money(line.quantity * line.unitCost),
-            line.firstPartnerShare == null ? "Pay girilmedi" : shareLabel(data.users, line.firstPartnerShare),
+            line.ownerId != null ? getMember(data.users, line.ownerId) : line.firstPartnerShare == null ? "Pay girilmedi" : shareLabel(data.users, line.firstPartnerShare),
           ])} />
           <div className="row"><p className="subtle">Ekleyen {getMember(data.users, purchase.actorId)}{purchase.paymentDate && " · " + (purchase.payments ?? []).map(payment => getMember(data.users, payment.payerId) + " " + money(payment.amount)).join(" + ") + " · " + dateLabel(purchase.paymentDate)}</p>
           <div className="actions">
@@ -661,7 +662,7 @@ function MissingRecords({ data, open }: { data: Shop; open: (editor: Editor) => 
   const stockRows = purchases.flatMap(purchase => {
     const issues = [
       !purchase.paymentDate && !purchase.openingPayerId && "Ödeme kaydı eksik",
-      purchase.lines.some(line => line.firstPartnerShare == null && line.usedQuantity < line.quantity) && "Stok kâr payı eksik",
+      purchase.lines.some(line => line.ownerId == null && line.firstPartnerShare == null && line.usedQuantity < line.quantity) && "Stok kâr payı eksik",
       purchase.lines.some(line => line.unitCost === 0) && "Sıfır maliyetli satırı kontrol et",
       purchase.supplier && purchase.rejectedUnits == null && "Kalite kontrolü girilmemiş",
       purchase.supplier && !purchase.orderedOn && "Tedarikçi sipariş tarihi eksik",
@@ -1080,7 +1081,7 @@ function ProductForm({ product, busy, save }: { product?: Product; busy: boolean
 }
 type Save = (event: FormEvent<HTMLFormElement>, action: string, build: (data: FormData) => unknown) => void;
 type DraftLine = { id: number; productId: string; quantity: string; priceOverride: string | null;
-  firstPartnerShare?: string; lotId?: string; original?: Purchase["lines"][number] };
+  firstPartnerShare?: string; ownerId?: string; lotId?: string; original?: Purchase["lines"][number] };
 function SaleCostPayer({ label, name, users, payerId }: { label: string; name: string; users: Member[]; payerId?: number | null }) {
   return <label>{label}<select name={name} defaultValue={payerId ?? ""}>
     <option value="">Kasaya ayrı masraf yazma</option>
@@ -1147,7 +1148,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const [lines, setLines] = useState<DraftLine[]>(() => {
     if (purchaseToEdit) return purchaseToEdit.lines.map((line, index) => ({
       id: index + 1, productId: String(line.productId), quantity: String(line.quantity), priceOverride: moneyInput(line.unitCost), original: line,
-      firstPartnerShare: line.firstPartnerShare == null ? "" : String(line.firstPartnerShare),
+      firstPartnerShare: line.firstPartnerShare == null ? "" : String(line.firstPartnerShare), ownerId: line.ownerId == null ? "" : String(line.ownerId),
     }));
     if (orderToEdit) return orderProducts(orderToEdit).map((line, index) => ({
       id: index + 1, productId: String(line.productId), quantity: String(line.quantity),
@@ -1167,7 +1168,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const [shippingPayer, setShippingPayer] = useState(String(orderToEdit?.shippingPayerId ?? ""));
   const [packing, setPacking] = useState(() => moneyInput(orderToEdit?.packing ?? defaultPacking(shop)));
   const [paid, setPaid] = useState(false);
-  const [personalSale, setPersonalSale] = useState(false);
+  const [sellerId, setSellerId] = useState(orderToEdit?.sellerId ?? user.id);
   const usesSaleTotal = !purchase && pricingMode === "bundle";
   const usesNet = netAfterShipping.trim() !== "";
   const canAddLine = purchaseToEdit
@@ -1210,14 +1211,14 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const quote = !orderToEdit && canPreviewPrices && Number.isSafeInteger(net) && Number.isSafeInteger(toMoney(packing))
     ? estimateQuote(rows.map(({ line }, i) => ({ productId: Number(line.productId), quantity: Number(line.quantity),
       lotId: line.lotId ? Number(line.lotId) : undefined, agreedTotal: agreedTotals[i] })), shop.purchases, net, toMoney(packing), quoteUsers[0].id,
-      personalSale ? (user.id === quoteUsers[0].id ? 100 : 0) : undefined)
+      undefined, sellerId)
     : null;
   const minimumProfit = shop.settings.minimumSaleProfit ?? 0;
   if (!products.length) return <div className="stack">
     <Empty>{purchase ? "Stok alımı kaydetmek için önce bir ürün ekle." : "Satış eklemek için stokta en az bir ürün olmalı."}</Empty>
     {purchase && <div className="actions"><AddButton primary onClick={addProduct}>Ürün Ekle</AddButton></div>}
   </div>;
-  return <form className="form" onSubmit={event => save(event, purchaseToEdit ? "purchase-edit" : orderToEdit ? "order-edit" : !purchase && personalSale ? "order-personal" : mode, data => {
+  return <form className="form" onSubmit={event => save(event, purchaseToEdit ? "purchase-edit-by-owner" : purchase ? "purchase-by-owner" : orderToEdit ? "order-edit" : "order-by-seller", data => {
     const date = field(data, "date");
     const baseLines = rows.map(({ line, price }) => ({ productId: Number(line.productId), quantity: Number(line.quantity),
       price: usesSaleTotal ? undefined : requiredMoney(price) }));
@@ -1230,18 +1231,20 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       if (purchaseToEdit) return {
         id: purchaseToEdit.id, revision: purchaseToEdit.revision, name, date, total: sum, ...purchaseDetails,
         lines: baseLines.map(({ price, ...line }, index) => ({ ...line, unitCost: price, lotId: lines[index].original?.lotId,
-        firstPartnerShare: Number(lines[index].firstPartnerShare) })),
+        firstPartnerShare: lines[index].firstPartnerShare == null || lines[index].firstPartnerShare === "" ? undefined : Number(lines[index].firstPartnerShare),
+          ownerId: lines[index].ownerId ? Number(lines[index].ownerId) : null })),
       };
       const amount = opening ? sum : requiredMoney(total);
       if (amount !== sum) throw new Error("Kutu toplamı, ürün satırlarının toplamıyla eşleşmeli.");
       return {
         name, date, total: amount, ...purchaseDetails,
-        lines: baseLines.map(({ price, ...line }, index) => ({ ...line, unitCost: price, firstPartnerShare: Number(lines[index].firstPartnerShare) })),
+        lines: baseLines.map(({ price, ...line }, index) => ({ ...line, unitCost: price, firstPartnerShare: lines[index].firstPartnerShare == null || lines[index].firstPartnerShare === "" ? undefined : Number(lines[index].firstPartnerShare),
+          ownerId: lines[index].ownerId ? Number(lines[index].ownerId) : null })),
         payment: paid ? paymentPayload(data, sum, shop.users) : undefined,
       };
     }
     return {
-      id: orderToEdit?.id, revision: orderToEdit?.revision,
+      id: orderToEdit?.id, revision: orderToEdit?.revision, sellerId: orderToEdit ? undefined : sellerId,
       platform, date, reference: field(data, "reference").trim() || undefined,
       lines: baseLines.map(({ price, ...line }, index) => ({ ...line, agreedPrice: price, lotId: lines[index].lotId ? Number(lines[index].lotId) : undefined })),
       saleTotal: usesSaleTotal ? requiredMoney(saleTotal) : undefined,
@@ -1271,10 +1274,13 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       <p className="subtle">Kalite kontrolü yapıldıysa kusur yokken 0 gir. Ürün satırlarına stoğa aldığın adetleri yaz.</p>
     </details>}
     {!purchase && !orderToEdit && <fieldset className="line-editor">
-      <legend>Satışın kâr paylaşımı</legend>
-      <label className="check"><input type="checkbox" checked={personalSale} onChange={event => setPersonalSale(event.target.checked)} />Kendi ürünümü sattım · kâr bölünmesin</label>
-      <p className="subtle">{personalSale ? `Bu satışın kârı veya zararı %100 ${user.name} hesabına yazılır. Stok maliyeti ve satış masrafları normal şekilde hesaplanır.` : "İşaretsiz bırakırsan stok partisinin mevcut kâr payı geçerli olur."}</p>
+      <legend>Satışı yapan kişi</legend>
+      <label>Kim sattı?<select value={sellerId} onChange={event => setSellerId(Number(event.target.value))} required>
+        {shop.users.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
+      </select></label>
+      <p className="subtle">Sahibi sattıysa kârın tamamı ona, diğer ortak sattıysa yarı yarıya. Ortak stokta parti payı kullanılır.</p>
     </fieldset>}
+    {orderToEdit?.sellerId != null && <p className="subtle">Satışı yapan: {getMember(shop.users, orderToEdit.sellerId)}</p>}
     {orderToEdit?.personalSellerId != null && <p className="subtle">Kişisel satış · Kâr payı: {shop.users.find(member => member.id === orderToEdit.personalSellerId)?.name} %100</p>}
     {!purchase && <label>Sipariş numarası veya referans (isteğe bağlı)<input name="reference" defaultValue={orderToEdit?.reference ?? ""} maxLength={100} /></label>}
     {!purchase && <label>Fiyat ve indirim yöntemi<select value={pricingMode} onChange={event => {
@@ -1300,16 +1306,20 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
           <label>{purchaseToEdit ? "Alınan adet" : "Adet"}<input type="number" min={Math.max(1, line.original?.usedQuantity ?? 0)} max={purchase ? 100000 : (product?.stock ?? 0) + (orderToEdit?.lines.filter(original => original.productId === product?.id).reduce((sum, original) => sum + original.quantity, 0) ?? 0)} inputMode="numeric" step={1} value={line.quantity} onChange={event => updateLine(line.id, { quantity: event.target.value })} required /></label>
           {!usesSaleTotal && <label>{purchase ? "Birim maliyet (₺)" : "Anlaşılan birim fiyat (₺)"}<input inputMode="decimal" value={price} readOnly={line.original?.hasSalesHistory} onChange={event => updateLine(line.id, { priceOverride: event.target.value })} maxLength={13} placeholder="0,00" required /></label>}
         </div>
-        {purchase && <ShareField users={shop.users} name={"share-" + line.id} value={line.original?.firstPartnerShare} required
+        {purchase && <label>Mal kimin?<select value={line.ownerId ?? ""} onChange={event => updateLine(line.id, { ownerId: event.target.value })}>
+          <option value="">Ortak · parti payı geçerli</option>
+          {shop.users.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
+        </select></label>}
+        {purchase && !line.ownerId && <ShareField users={shop.users} name={"share-" + line.id} value={line.firstPartnerShare == null || line.firstPartnerShare === "" ? null : Number(line.firstPartnerShare)} required={!line.original}
           onChange={share => updateLine(line.id, { firstPartnerShare: share })} />}
-        {purchase && <p className="subtle">Bu alımdaki ürünlerin kâr payı. %100 ve %0 ile tek ortağa ait stok girebilirsin.</p>}
+        {purchase && line.ownerId && <p className="subtle">Bu seçim yalnızca sonraki satışların kâr paylaşımını belirler. Alımı ödeyen kişi ayrıca kaydedilir.</p>}
         {line.original?.hasSalesHistory && <p className="subtle">Satış veya hasar/kayıp kayıtlarında kullanılan {line.original.usedQuantity} adet · Ürün ve birim maliyet işlem geçmişi nedeniyle sabit.</p>}
         {!purchase && product && <label>Stok partisi<select value={line.lotId ?? ""} onChange={event => updateLine(line.id, { lotId: event.target.value })}>
           <option value="">{orderToEdit ? "Otomatik · mevcut partileri önceliklendir" : "Otomatik · önce en eski parti"}</option>
           {shop.purchases.flatMap(batch => batch.lines.filter(item => item.productId === product.id).map(item => {
             const available = item.quantity - item.usedQuantity + (orderToEdit?.lines.filter(current => current.lotId === item.lotId)
               .reduce((sum, current) => sum + current.quantity, 0) ?? 0);
-            return available > 0 ? <option key={item.lotId} value={item.lotId}>{batch.name} · {dateLabel(batch.date)} · {available} adet · {money(item.unitCost)} / adet{item.firstPartnerShare != null ? " · " + shareLabel(shop.users, item.firstPartnerShare) : ""}</option> : null;
+            return available > 0 ? <option key={item.lotId} value={item.lotId}>{batch.name} · {dateLabel(batch.date)} · {available} adet · {money(item.unitCost)} / adet{item.ownerId != null ? " · Mal sahibi: " + getMember(shop.users, item.ownerId) : item.firstPartnerShare != null ? " · " + shareLabel(shop.users, item.firstPartnerShare) : ""}</option> : null;
           }))}
         </select></label>}
         {!purchase && listPrice !== undefined && <p className="subtle">{platform} liste fiyatı {money(listPrice)}</p>}
@@ -1416,6 +1426,7 @@ function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (e
   ];
   return <div className="stack">
     <div className="inline"><p>{order.platform} · {order.reference || "#" + order.id} · {dateLabel(order.date)}</p><span className="pill">{statusLabel[order.status]}</span></div>
+    {(order.sellerId ?? order.personalSellerId) != null && <p className="subtle">Satışı yapan: {getMember(users, (order.sellerId ?? order.personalSellerId)!)}</p>}
     {order.personalSellerId != null && <p className="subtle">Kişisel satış · Kâr payı: {users.find(member => member.id === order.personalSellerId)?.name} %100</p>}
     <Table headers={["Ürün", "Adet", "Birim liste fiyatı", "Birim satış fiyatı", "Satır indirimi", "Stok maliyeti"]} rows={order.lines.map(line => [
       line.productName, line.quantity, money(line.listPrice), money(line.agreedPrice),

@@ -236,3 +236,17 @@ test("personal sale quote gives all profit or loss to the seller and preserves s
   assert.deepEqual(personal.stock, normal.stock);
   assert.deepEqual(loss.profit, [0, -1200]);
 });
+
+test("seller quote applies each lot's owner independently of the stock payer", () => {
+  const purchases = [{ date: "2026-12-01", openingPayerId: 2, payments: [], lines: [
+    { lotId: 1, productId: 1, quantity: 1, usedQuantity: 0, unitCost: 1000, firstPartnerShare: 35, ownerId: 1 },
+    { lotId: 2, productId: 2, quantity: 1, usedQuantity: 0, unitCost: 1000, firstPartnerShare: 35, ownerId: 2 },
+    { lotId: 3, productId: 3, quantity: 1, usedQuantity: 0, unitCost: 1000, firstPartnerShare: 35 },
+  ] }];
+  const offer = [1, 2, 3].map(productId => ({ productId, quantity: 1, agreedTotal: 3000 }));
+  const first = estimateQuote(offer, purchases, 9000, 0, 1, undefined, 1);
+  const second = estimateQuote(offer, purchases, 9000, 0, 1, undefined, 2);
+  assert.deepEqual(first.profit, [3700, 2300]);
+  assert.deepEqual(second.profit, [1700, 4300]);
+  assert.deepEqual(first.stock, [0, 3000]);
+});
