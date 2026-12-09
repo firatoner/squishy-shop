@@ -223,3 +223,16 @@ test("offer preview uses the chosen lot for both stock cost and product partners
     { costTotal: 2100, margin: 3000, stock: [0, 2100], unknownStock: 0, profit: [2250, 750], missingShare: false });
   assert.equal(estimateQuote([{ ...offer[0], quantity: 2 }], purchases, 5500, 400, 1), null);
 });
+
+test("personal sale quote gives all profit or loss to the seller and preserves stock reimbursement", () => {
+  const purchases = [{ date: "2026-12-01", openingPayerId: 1, payments: [],
+    lines: [{ lotId: 1, productId: 1, quantity: 3, usedQuantity: 0, unitCost: 2000, firstPartnerShare: 50 }] }];
+  const offer = [{ productId: 1, quantity: 1, agreedTotal: 5000 }];
+  const normal = estimateQuote(offer, purchases, 5000, 200, 1);
+  const personal = estimateQuote(offer, purchases, 5000, 200, 1, 100);
+  const loss = estimateQuote(offer, purchases, 1000, 200, 1, 0);
+  assert.deepEqual(normal.profit, [1400, 1400]);
+  assert.deepEqual(personal.profit, [2800, 0]);
+  assert.deepEqual(personal.stock, normal.stock);
+  assert.deepEqual(loss.profit, [0, -1200]);
+});

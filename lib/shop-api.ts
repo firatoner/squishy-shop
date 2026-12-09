@@ -178,6 +178,7 @@ function mutation(action: string, input: Input) {
       if (input.direction !== "in" && input.direction !== "out") fail("Stok giriş veya çıkışını seçin.");
       return { id: id(input.id), direction: input.direction, quantity: quantity(input.quantity), date: date(input.date), note: strings(input.note, "Not", 500, false) };
     case "order":
+    case "order-personal":
     case "order-edit": {
       const platform = input.platform;
       if (platform !== "Dolap" && platform !== "Gardrops") fail("Dolap veya Gardrops seçin.");
