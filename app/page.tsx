@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Activity, Archive, BarChart3, Boxes, CalendarDays, Check, Download, Heart, House, LogOut, Plus, Receipt, Settings, ShoppingBag, Sparkles, Users, Wallet, X } from "lucide-react";
 import { estimateQuote } from "@/lib/shop-quote";
-import { allocate, calculatePartnership, type OrderRefund, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
+import { allocate, calculatePartnership, outstandingSalePayments, type OrderRefund, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
 import { calculatePerformance, comparePlatforms, restockSuggestions, performanceTrend } from "@/lib/shop-performance";
 import { budgetPurchases, lastYear, stockoutDays, supplierStats, type WholesalePrice } from "@/lib/shop-planning";
 import { boughtTogether, tiedCapital, purchaseRecovery, previousPeriod, periodSummary } from "@/lib/shop-analytics";
@@ -409,13 +409,21 @@ function WeeklyPartnerSummary({ data }: { data: Shop }) {
   </Panel>;
 }
 
-function PartnersPage({ data, open }: { data: Shop; open: (editor: Editor) => void }) {
+function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (editor: Editor) => void }) {
   const [from, setFrom] = useState(() => shiftDays(today(), -29));
   const [through, setThrough] = useState(today);
   const valid = from !== "" && through !== "" && from <= through;
   const [allSales, setAllSales] = useState(false);
+  const [paymentFilter, setPaymentFilter] = useState<"all" | "receivable" | "payable">("all");
   const figures = valid ? calculatePartnership(data, from, through) : null;
   const listedSales = figures?.saleSettlements.filter(sale => allSales || sale.date >= from) ?? [];
+  const outstanding = outstandingSalePayments(figures?.saleSettlements ?? [], through);
+  const receivableDirection = user.id === figures?.partners[0].id ? 1 : -1;
+  const receivable = outstanding.reduce((sum, row) => sum + Math.max(0, row.remaining * receivableDirection), 0);
+  const payable = outstanding.reduce((sum, row) => sum + Math.max(0, -row.remaining * receivableDirection), 0);
+  const waitingRows = outstanding.filter(row => paymentFilter === "all" || ((row.remaining * receivableDirection > 0) === (paymentFilter === "receivable")));
+  const unlinkedPayments = (data.partnerTransfers ?? []).filter(transfer => transfer.date <= through).reduce((sum, transfer) =>
+    sum + Math.max(0, transfer.amount - (transfer.allocations ?? []).reduce((linked, part) => linked + part.amount, 0)), 0);
   const transfers = (data.partnerTransfers ?? []).filter(transfer => transfer.date >= from && transfer.date <= through);
   const names = figures?.partners.map(partner => getMember(data.users, partner.id));
   const sender = figures && figures.partners[figures.firstBalance > 0 ? 1 : 0];
@@ -462,6 +470,27 @@ function PartnersPage({ data, open }: { data: Shop; open: (editor: Editor) => vo
             <div className="actions">{data.orders.filter(order => figures.missingShares.has(order.id)).map(order =>
               <button key={order.id} onClick={() => open({ type: "order-detail", order })}>{order.platform} · {order.reference || "#" + order.id}</button>)}</div>
           </div>}
+        </Panel>
+        <Panel title="Bekleyen ortak ödemeleri">
+          <div className="form form-row">
+            <div><strong>Bana gelecek: {money(receivable)}</strong><br /><span className="subtle">Ben ödeyeceğim: {money(payable)}</span></div>
+            <label>Göster<select value={paymentFilter} onChange={event => setPaymentFilter(event.target.value as typeof paymentFilter)}>
+              <option value="all">Tüm bekleyenler</option><option value="receivable">Bana gelecek</option><option value="payable">Ben ödeyeceğim</option>
+            </select></label>
+          </div>
+          <p className="subtle">Bekleme, tahsilat tarihinden {dateLabel(through)} tarihine kadar sayılır. Eski açık satışlar da görünür. Tutarları yalnızca satışa bağlanan transferler düşürür.</p>
+          {unlinkedPayments > 0 && <p className="subtle">{money(unlinkedPayments)} tutarında satışa bağlanmamış transfer genel bakiyeye yansıyor; burada hangi satıştan düşüleceği bilinmiyor. Eski bir transferi tekrar kaydetme.</p>}
+          {waitingRows.length ? <Table headers={["Satış", "Tahsilat tarihi", "Bekleme", "Kalan ödeme", "İşlem"]} rows={waitingRows.map(row => {
+            const order = ordersById.get(row.orderId);
+            return [
+              order ? <button key={row.orderId} onClick={() => open({ type: "order-detail", order })}>{order.platform} · {order.reference || "#" + row.orderId}</button> : "#" + row.orderId,
+              dateLabel(row.receiptDate),
+              <strong key={"age-" + row.orderId}>{row.waitingDays === 0 ? "Bugün" : row.waitingDays + " gündür"}</strong>,
+              paymentCell(row.remaining),
+              <button key={"pay-" + row.orderId} onClick={() => open({ type: "partner-transfer", orderId: row.orderId,
+                senderId: figures.partners[row.remaining > 0 ? 1 : 0].id, amount: Math.abs(row.remaining) })}>Yeni ödeme bağla</button>,
+            ];
+          })} /> : <Empty>Bu seçimde açık satış ödemesi yok.</Empty>}
         </Panel>
         <Panel title="Satış bazında ödeme hesabı">
           <div className="form"><label className="check"><input type="checkbox" checked={allSales} onChange={event => setAllSales(event.target.checked)} />Bitiş tarihine kadarki tüm satışları göster</label></div>
@@ -1813,14 +1842,14 @@ function EditorDialog({ editor, shop, user, busy, error, save, open, close }: { 
     <EditorBody key={editor.type + (editor.type === "order-status" ? editor.status : "")} editor={editor} shop={shop} user={user} busy={busy} save={save} open={open} />
   </dialog>;
 }
-function visiblePage(page: PageName, shop: Shop, open: (editor: Editor) => void) {
+function visiblePage(page: PageName, shop: Shop, user: Member, open: (editor: Editor) => void) {
   switch (page) {
     case "dashboard": return <Dashboard data={shop} open={open} />;
     case "products": return <Products products={shop.products} open={open} />;
     case "orders": return <Orders orders={shop.orders} open={open} />;
     case "stock": return <StockPage data={shop} open={open} />;
     case "cash": return <CashPage data={shop} open={open} />;
-    case "partners": return <PartnersPage data={shop} open={open} />;
+    case "partners": return <PartnersPage data={shop} user={user} open={open} />;
     case "performance": return <PerformancePage data={shop} />;
     case "analytics": return <BusinessAnalyticsPage data={shop} />;
     case "platforms": return <PlatformsPage data={shop} />;
@@ -1938,7 +1967,7 @@ export default function Home() {
       {loadError && <p className="form-error editor-error" role="alert">{loadError} <button onClick={() => void refresh().catch(error => setLoadError(errorMessage(error)))}>Tekrar dene</button></p>}
       {notice && <p className="notice" role="status">{notice}</p>}
       {latest?.actorId === user.id && Object.hasOwn(undoLabels, latest.action) && <div className="actions undo-action"><button type="button" onClick={() => open({ type: "undo", audit: latest })}>Son işlemi geri al</button></div>}
-      {visiblePage(page, shop, open)}
+      {visiblePage(page, shop, user, open)}
     </main>
     {editor && <EditorDialog editor={editor} shop={shop} user={user} busy={busy} error={editorError} save={save} open={open} close={() => setEditor(null)} />}
   </div>;

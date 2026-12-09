@@ -123,6 +123,17 @@ function reimbursements(purchases: Map<number, PaidPurchase>, costs: Map<number,
   return { paid, latest };
 }
 
+type SaleSettlement = { orderId: number; date: string; receiptDate: string; stock: number; profit: number; adjustments: number; total: number; matched: number; remaining: number };
+
+export function outstandingSalePayments(settlements: SaleSettlement[], through: string) {
+  const end = Date.parse(through + "T00:00:00Z");
+  return settlements
+    // An overpayment can reverse the displayed per-sale balance, but isn't an unpaid share of that sale.
+    .filter(row => row.total !== 0 && row.remaining !== 0 && Math.sign(row.total) === Math.sign(row.remaining) && row.receiptDate <= through)
+    .map(row => ({ ...row, waitingDays: Math.max(0, Math.round((end - Date.parse(row.receiptDate + "T00:00:00Z")) / 86400000)) }))
+    .sort((a, b) => b.waitingDays - a.waitingDays || a.orderId - b.orderId);
+}
+
 export function calculatePartnership(data: PartnershipData, from: string, through: string) {
   const [first, second] = [...data.users].sort((a, b) => a.id - b.id);
   const inPeriod = (day: string) => day >= from && day <= through;
@@ -144,7 +155,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
   let excludedReceipts = 0;
   // Positive amounts are owed to the first partner, negative amounts to the second.
   const balance = { stock: 0, profit: 0, adjustments: 0, transfers: 0 };
-  const saleSettlements: { orderId: number; date: string; stock: number; profit: number; adjustments: number; total: number; matched: number; remaining: number }[] = [];
+  const saleSettlements: SaleSettlement[] = [];
   const matchedByOrder = new Map<number, number>();
   for (const transfer of data.partnerTransfers ?? []) {
     if (transfer.date > through) continue;
@@ -230,7 +241,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     balance.adjustments += adjustments;
     const total = stock + profit + adjustments;
     const matched = matchedByOrder.get(order.id) ?? 0;
-    saleSettlements.push({ orderId: order.id, date: eligibleDate, stock, profit, adjustments, total, matched, remaining: total + matched });
+    saleSettlements.push({ orderId: order.id, date: eligibleDate, receiptDate: order.receiptDate!, stock, profit, adjustments, total, matched, remaining: total + matched });
   }
 
   let awaitingLossPayments = 0;

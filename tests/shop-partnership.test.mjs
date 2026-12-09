@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { calculatePartnership } from "../lib/shop-partnership.ts";
+import { calculatePartnership, outstandingSalePayments } from "../lib/shop-partnership.ts";
 import { estimateQuote } from "../lib/shop-quote.ts";
 import { calculatePerformance, comparePlatforms, restockSuggestions, performanceTrend } from "../lib/shop-performance.ts";
 
@@ -38,7 +38,7 @@ test("splits each product at its sale rate, reimburses sold FIFO stock, and nets
   assert.equal(before.firstBalance, -51200);
   assert.deepEqual(before.balance, { stock: -16000, profit: -32700, adjustments: -2500, transfers: 0 });
   assert.deepEqual(before.saleSettlements,
-    [{ orderId: sale.id, date, stock: -16000, profit: -32700, adjustments: 0, total: -48700, matched: 0, remaining: -48700 }]);
+    [{ orderId: sale.id, date, receiptDate: date, stock: -16000, profit: -32700, adjustments: 0, total: -48700, matched: 0, remaining: -48700 }]);
   const withTransfer = { ...fixtures, partnerTransfers: [{ senderId: 1, recipientId: 2, date: "2026-12-01", amount: 51200 }] };
   assert.equal(calculatePartnership(withTransfer, from, through).firstBalance, -51200);
   const nextPeriod = calculatePartnership(withTransfer, "2026-12-01", "2026-12-31");
@@ -252,4 +252,16 @@ test("seller quote applies each lot's owner independently of the stock payer", (
   const ownerMode = estimateQuote(offer, purchases, 9000, 0, 1, undefined, 1, true);
   assert.deepEqual(ownerMode.profit, [2700, 3300]);
   assert.deepEqual(ownerMode.stock, [0, 3000]);
+});
+
+test("ages only open sale payments from receipt, not later stock settlement", () => {
+  const row = { date: "2026-12-06", receiptDate: "2026-12-01", stock: 0, profit: 1000, adjustments: 0, total: 1000 };
+  const pending = outstandingSalePayments([
+    { ...row, orderId: 4, matched: -350, remaining: 650 },
+    { ...row, orderId: 5, matched: -1000, remaining: 0 },
+    { ...row, orderId: 6, matched: -1050, remaining: -50 },
+    { ...row, orderId: 7, receiptDate: "2026-12-09", total: -450, matched: 0, remaining: -450 },
+    { ...row, orderId: 8, receiptDate: "2026-12-10", matched: 0, remaining: 1000 },
+  ], "2026-12-09");
+  assert.deepEqual(pending.map(({ orderId, waitingDays, remaining }) => [orderId, waitingDays, remaining]), [[4, 8, 650], [7, 0, -450]]);
 });

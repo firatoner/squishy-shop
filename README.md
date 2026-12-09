@@ -55,6 +55,7 @@
 - Satış formunda teklif önizlemesi stok partilerini ve sipariş masraflarını kullanarak ortakların tahmini stok iadesini ve kâr payını gösterir. Ayarlar ekranındaki asgari kâr eşiği uyarı verir. Satış detayında beklenen ve gerçek tahsilat karşılaştırılır.
 - Paketlenmiş satışa ürün bazında iade ekleyin. Satılabilir adet satış partisinin stok miktarına döner. Müşteriye ödenen tutar tahsilat hesabına iade çıkışı olarak yazılır ve ortak hesabından düşer.
 - Ortaklar ekranında bir transferin tamamını veya bir kısmını satışlara bağlayın. Satış başına kalan tutar bağlı transferleri kullanır. Başlıktaki birikimli borç bütün transferleri birer kez sayar. Haftalık hesap özeti seçilen tarihte biten yedi günü gösterir.
+- Ortaklar → **Bekleyen ortak ödemeleri** ekranında satışa göre kalan tutarı, kimin kime ödeyeceğini ve tahsilattan itibaren geçen günü görün. Kısmi transferi ilgili satışa bağlayın; bağlantısız transfer genel bakiyeden düşer ama satışa otomatik atanmaz.
 - Raporlarda satış, stok hareketi ve gider için başlangıç ve bitiş tarihini seçip Excel uyumlu CSV alın.
 
 ## Yerel geliştirme ve kontroller
