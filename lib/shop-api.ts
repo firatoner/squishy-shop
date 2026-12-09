@@ -184,6 +184,7 @@ function mutation(action: string, input: Input) {
     case "order":
     case "order-personal":
     case "order-by-seller":
+    case "order-by-seller-owner-profit":
     case "order-edit": {
       const platform = input.platform;
       if (platform !== "Dolap" && platform !== "Gardrops") fail("Dolap veya Gardrops seçin.");
@@ -201,7 +202,7 @@ function mutation(action: string, input: Input) {
       if (netAfterShipping !== undefined && netAfterShipping + shipping > gross) fail("Net tutar ve cepten ödenen kargo satış toplamını aşamaz.");
       const packing = money(input.packing, "Paketleme");
       const payer = (value: unknown, amount: number) => !amount ? null : value == null ? value : id(value);
-      return { platform, date: date(input.date), sellerId: action === "order-by-seller" ? id(input.sellerId) : undefined,
+      return { platform, date: date(input.date), sellerId: action === "order-by-seller" || action === "order-by-seller-owner-profit" ? id(input.sellerId) : undefined,
         shippingPayerId: payer(input.shippingPayerId, shipping),
         packingPayerId: payer(input.packingPayerId, packing), reference: strings(input.reference, "Sipariş numarası", 120, false), lines, saleTotal, netAfterShipping,
         id: action === "order-edit" ? id(input.id) : undefined,

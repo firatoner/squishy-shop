@@ -27,6 +27,7 @@ type Order = {
   netAfterShipping?: number | null;
   personalSellerId?: number;
   sellerId?: number;
+  otherOwnerGetsProfit?: boolean;
   shippingPayerId?: number | null; packingPayerId?: number | null;
   expectedReceipt: number; profit: number; actorId: number; receiptDate: string | null; receiptAmount: number | null;
   recipientId: number | null; returnSellable?: boolean | null; returnLines?: { productId: number; quantity: number }[];
@@ -1169,6 +1170,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const [packing, setPacking] = useState(() => moneyInput(orderToEdit?.packing ?? defaultPacking(shop)));
   const [paid, setPaid] = useState(false);
   const [sellerId, setSellerId] = useState(orderToEdit?.sellerId ?? user.id);
+  const [otherOwnerGetsProfit, setOtherOwnerGetsProfit] = useState(false);
   const usesSaleTotal = !purchase && pricingMode === "bundle";
   const usesNet = netAfterShipping.trim() !== "";
   const canAddLine = purchaseToEdit
@@ -1211,14 +1213,14 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const quote = !orderToEdit && canPreviewPrices && Number.isSafeInteger(net) && Number.isSafeInteger(toMoney(packing))
     ? estimateQuote(rows.map(({ line }, i) => ({ productId: Number(line.productId), quantity: Number(line.quantity),
       lotId: line.lotId ? Number(line.lotId) : undefined, agreedTotal: agreedTotals[i] })), shop.purchases, net, toMoney(packing), quoteUsers[0].id,
-      undefined, sellerId)
+      undefined, sellerId, otherOwnerGetsProfit)
     : null;
   const minimumProfit = shop.settings.minimumSaleProfit ?? 0;
   if (!products.length) return <div className="stack">
     <Empty>{purchase ? "Stok alımı kaydetmek için önce bir ürün ekle." : "Satış eklemek için stokta en az bir ürün olmalı."}</Empty>
     {purchase && <div className="actions"><AddButton primary onClick={addProduct}>Ürün Ekle</AddButton></div>}
   </div>;
-  return <form className="form" onSubmit={event => save(event, purchaseToEdit ? "purchase-edit-by-owner" : purchase ? "purchase-by-owner" : orderToEdit ? "order-edit" : "order-by-seller", data => {
+  return <form className="form" onSubmit={event => save(event, purchaseToEdit ? "purchase-edit-by-owner" : purchase ? "purchase-by-owner" : orderToEdit ? "order-edit" : otherOwnerGetsProfit ? "order-by-seller-owner-profit" : "order-by-seller", data => {
     const date = field(data, "date");
     const baseLines = rows.map(({ line, price }) => ({ productId: Number(line.productId), quantity: Number(line.quantity),
       price: usesSaleTotal ? undefined : requiredMoney(price) }));
@@ -1278,9 +1280,12 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       <label>Kim sattı?<select value={sellerId} onChange={event => setSellerId(Number(event.target.value))} required>
         {shop.users.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
       </select></label>
-      <p className="subtle">Sahibi sattıysa kârın tamamı ona, diğer ortak sattıysa yarı yarıya. Ortak stokta parti payı kullanılır.</p>
+      <label>Başka ortağın malıysa kâr nasıl paylaşılsın?<select value={otherOwnerGetsProfit ? "owner" : "split"} onChange={event => setOtherOwnerGetsProfit(event.target.value === "owner")}>
+        <option value="split">%50 / %50 böl</option><option value="owner">%100 mal sahibine bırak</option>
+      </select></label>
+      <p className="subtle">Bu seçim sadece başka ortağa ait ürün satırlarında geçerli. Kendi malında kâr sana, ortak malda kayıtlı parti payına göre yazılır. Stok maliyeti ayrı hesaplanır.</p>
     </fieldset>}
-    {orderToEdit?.sellerId != null && <p className="subtle">Satışı yapan: {getMember(shop.users, orderToEdit.sellerId)}</p>}
+    {orderToEdit?.sellerId != null && <p className="subtle">Satışı yapan: {getMember(shop.users, orderToEdit.sellerId)}{orderToEdit.otherOwnerGetsProfit && " · Diğer ortağın malında kâr %100 sahibine"}</p>}
     {orderToEdit?.personalSellerId != null && <p className="subtle">Kişisel satış · Kâr payı: {shop.users.find(member => member.id === orderToEdit.personalSellerId)?.name} %100</p>}
     {!purchase && <label>Sipariş numarası veya referans (isteğe bağlı)<input name="reference" defaultValue={orderToEdit?.reference ?? ""} maxLength={100} /></label>}
     {!purchase && <label>Fiyat ve indirim yöntemi<select value={pricingMode} onChange={event => {
@@ -1427,6 +1432,7 @@ function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (e
   return <div className="stack">
     <div className="inline"><p>{order.platform} · {order.reference || "#" + order.id} · {dateLabel(order.date)}</p><span className="pill">{statusLabel[order.status]}</span></div>
     {(order.sellerId ?? order.personalSellerId) != null && <p className="subtle">Satışı yapan: {getMember(users, (order.sellerId ?? order.personalSellerId)!)}</p>}
+    {order.otherOwnerGetsProfit && <p className="subtle">Diğer ortağın malında kâr %100 mal sahibine</p>}
     {order.personalSellerId != null && <p className="subtle">Kişisel satış · Kâr payı: {users.find(member => member.id === order.personalSellerId)?.name} %100</p>}
     <Table headers={["Ürün", "Adet", "Birim liste fiyatı", "Birim satış fiyatı", "Satır indirimi", "Stok maliyeti"]} rows={order.lines.map(line => [
       line.productName, line.quantity, money(line.listPrice), money(line.agreedPrice),

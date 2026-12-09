@@ -249,4 +249,7 @@ test("seller quote applies each lot's owner independently of the stock payer", (
   assert.deepEqual(first.profit, [3700, 2300]);
   assert.deepEqual(second.profit, [1700, 4300]);
   assert.deepEqual(first.stock, [0, 3000]);
+  const ownerMode = estimateQuote(offer, purchases, 9000, 0, 1, undefined, 1, true);
+  assert.deepEqual(ownerMode.profit, [2700, 3300]);
+  assert.deepEqual(ownerMode.stock, [0, 3000]);
 });
