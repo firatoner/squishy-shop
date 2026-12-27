@@ -82,3 +82,42 @@ test("product-specific receipts reconcile mixed baskets, sparse history falls ba
  noValidHistory.orders=[];
  assert.equal(calculateStockValue(noValidHistory,{Dolap:null,Gardrops:null,packing:1000}).rows[0].platforms.Dolap.profit,null);
 });
+
+test("partner projection returns capital to actual payer, splits shared profit, and reconciles uncertain ownership",()=>{
+ const line=(ownerId,ownershipKind,firstPartnerShare)=>({productId:1,quantity:1,usedQuantity:0,unitCost:10000,ownerId,ownershipKind,firstPartnerShare});
+ const purchase=(lines,payments)=>({total:10000,payerId:null,paymentDate:null,payments,lines});
+ const fixture={
+  users:[{id:2,name:"Mert"},{id:1,name:"Fırat"}],
+  products:[{id:1,name:"Product",stock:6,dolapListPrice:20000,gardropsListPrice:20000}],
+  purchases:[
+   purchase([line(1,"personal",50)],[{payerId:2,amount:10000}]),
+   purchase([line(2,"personal",50)],[{payerId:1,amount:10000}]),
+   purchase([line(null,"shared",30)],[{payerId:1,amount:10000}]),
+   purchase([line(null,"legacy",50)],[{payerId:1,amount:6000},{payerId:2,amount:4000}]),
+   purchase([line(null,"legacy",0)],[{payerId:1,amount:10000}]),
+   purchase([line(null,"shared",50)],[])
+  ],orders:[],settings:{defaultPacking:1000}
+ };
+ const value=calculateStockValue(fixture,{Dolap:10,Gardrops:10,shipping:{Dolap:0,Gardrops:0},packing:1000});
+ const s=value.partnerScenarios.Dolap;
+ assert.equal(s.estimatedNet,102000);
+ assert.equal(s.estimatedProfit,42000);
+ assert.equal(s.personalUnits,2);
+ assert.equal(s.commonUnits,3);
+ assert.equal(s.legacySharedUnits,1);
+ assert.equal(s.unknownOwnerUnits,1);
+ assert.deepEqual(s.partners[0].personal,{capital:10000,profit:7000,total:17000});
+ assert.deepEqual(s.partners[0].common,{capital:16000,profit:9100,total:25100});
+ assert.deepEqual(s.partners[0].unknown,{capital:10000,profit:0,total:10000});
+ assert.deepEqual(s.partners[0].combined,{capital:36000,profit:16100,total:52100});
+ assert.deepEqual(s.partners[1].combined,{capital:14000,profit:18900,total:32900});
+ assert.deepEqual(s.unassigned.combined,{capital:10000,profit:7000,total:17000});
+ assert.equal(s.reconciliationDifference,0);
+ assert.equal(s.estimatedNet,value.projections.Dolap.net);
+ const missing=calculateStockValue(fixture,{Dolap:null,Gardrops:10,shipping:{Dolap:0,Gardrops:0},packing:1000});
+ assert.equal(missing.partnerScenarios.Dolap.unestimatedUnits,6);
+ assert.equal(missing.partnerScenarios.Dolap.estimatedUnits,0);
+ const loss=calculateStockValue(fixture,{Dolap:90,Gardrops:10,shipping:{Dolap:0,Gardrops:0},packing:1000});
+ assert.equal(loss.partnerScenarios.Dolap.reconciliationDifference,0);
+ assert.equal(loss.partnerScenarios.Dolap.estimatedProfit,-54000);
+});

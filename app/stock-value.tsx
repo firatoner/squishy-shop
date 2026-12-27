@@ -38,6 +38,47 @@ export function StockValuePage({ data }: { data: StockValueData }) {
     </div>
     {stock.unmatched > 0 && <p className="panel">Uyarı: Ürün stok sayıları ile alış parti miktarları arasında {stock.unmatched} adet fark var. Değerler yalnız kayıtlı kalan partilerden hesaplandı.</p>}
     <div className="panel stack">
+      <h2>Stok satılırsa toplam ne kalır?</h2>
+      <p className="subtle">Dolap ve Gardrops aynı stoğun iki alternatif satış senaryosu; birbirine eklenmez. Tahmin, mevcut liste fiyatları ve gerçek tahsilat geçmişine dayanır.</p>
+      <div className="table-wrap"><table><thead><tr><th>Mağaza toplamı</th>{stockPlatforms.map(p=><th key={p}>{p}</th>)}</tr></thead><tbody>
+        <tr><td>Hesaba yatacak tahmini tutar</td>{stockPlatforms.map(p=><td key={p}><strong>{money(stock.projections[p].receipt)}</strong></td>)}</tr>
+        <tr><td>Kargo ve paketleme sonrası net</td>{stockPlatforms.map(p=><td key={p}><strong>{money(stock.projections[p].net)}</strong></td>)}</tr>
+        <tr><td>Stok alış bedeli düşüldükten sonra kâr</td>{stockPlatforms.map(p=><td key={p}><strong>{money(stock.projections[p].profit)}</strong></td>)}</tr>
+        <tr><td>Hesaplanabilen stok</td>{stockPlatforms.map(p=><td key={p}>{stock.partnerScenarios[p].estimatedUnits}/{stock.units} adet</td>)}</tr>
+      </tbody></table></div>
+    </div>
+    <div className="panel stack">
+      <h2>Ortaklara kalan tahmini tutar</h2>
+      <p className="subtle">Kişisel malı sahibi kendisi satıyor varsayılır; ortak malın kârı kayıtlı oranla bölünür. Stok alış bedeli her zaman ödeyen kişiye döner. Bu tutarlar satış sonrası giderler düşüldükten sonra sermaye iadesi + kârdır; gerçek banka tahsilatı değildir; mevcut ortak borçları ve alacakları dahil edilmez.</p>
+      <div className="form-row">
+        {stockPlatforms.map(platform=>{
+          const scenario=stock.partnerScenarios[platform];
+          return <div className="panel stack" key={platform}>
+            <h3>{platform}</h3>
+            {scenario.unestimatedUnits>0&&<p className="subtle">{scenario.estimatedUnits} adet hesaplandı, {scenario.unestimatedUnits} adet tahmin dışında. Aşağıdakiler kısmi toplamdır.</p>}
+            {scenario.partners.map(person=><div key={person.id} className="metric">
+              <span>{person.name} · tahmini eline geçecek</span>
+              <strong className="metric-value">{money(scenario.estimatedUnits?person.combined.total:null)}</strong>
+              <small className="subtle">Sermaye: {money(scenario.estimatedUnits?person.combined.capital:null)} · Kâr: {money(scenario.estimatedUnits?person.combined.profit:null)}</small>
+              <div className="table-wrap"><table><thead><tr><th>Kaynak</th><th>Sermaye</th><th>Kâr</th><th>Toplam</th></tr></thead><tbody>
+                {(["personal","common","unknown"] as const).map(key=><tr key={key}><td>{key==="personal"?"Kişisel mallar":key==="common"?"Ortak mallar":"Sahibi belirsiz mallar"}</td><td>{money(scenario.estimatedUnits?person[key].capital:null)}</td><td>{money(scenario.estimatedUnits?person[key].profit:null)}</td><td>{money(scenario.estimatedUnits?person[key].total:null)}</td></tr>)}
+              </tbody></table></div>
+            </div>)}
+            <div className="table-wrap"><table><thead><tr><th>Mağaza mutabakatı</th><th>Tutar</th></tr></thead><tbody>
+              <tr><td>Ortaklara atanan toplam</td><td>{money(scenario.estimatedUnits?scenario.assignedNet:null)}</td></tr>
+              <tr><td>Atanamayan sermaye</td><td>{money(scenario.estimatedUnits?scenario.unassigned.combined.capital:null)}</td></tr>
+              <tr><td>Atanamayan kâr</td><td>{money(scenario.estimatedUnits?scenario.unassigned.combined.profit:null)}</td></tr>
+              <tr><td>Gider sonrası hesaplanan mağaza neti</td><td><strong>{money(scenario.estimatedUnits?scenario.estimatedNet:null)}</strong></td></tr>
+              <tr><td>Hesap farkı</td><td>{money(scenario.estimatedUnits?scenario.reconciliationDifference:null)}</td></tr>
+            </tbody></table></div>
+            <small className="subtle">{scenario.personalUnits} kişisel · {scenario.commonUnits} ortak · {scenario.unknownOwnerUnits} sahibi belirsiz adet. {scenario.legacySharedUnits>0&&scenario.legacySharedUnits+" adet eski %50 kaydı, iki ortağın alışı ödediği için yalnız bu tahminde ortak kabul edildi."}</small>
+          </div>;
+        })}
+      </div>
+      <p className="subtle">Atanamayan tutar, ödeme kaydı bulunmayan/ödenmemiş sermayeyi veya sahibi ve kâr paylaşımı doğrulanmayan malları gösterir. Sahibi belirsiz malların ödenmiş sermayesi ödeyene yazılabilir, ancak kârı otomatik bölünmez. Zarar varsa ilgili kâr payını azaltır.</p>
+    </div>
+
+    <div className="panel stack">
       <h2 id="stock-detail-heading">Ürüne özel satış tahmini</h2>
       <p className="subtle">Tahsil edilmiş ve iadesiz satışlardan hesaplanır. Aynı platformda en az 2 uygun sipariş varsa ürüne ait oran, aksi halde o platformun genel oranı kullanılır. Birden fazla ürünlü siparişte tahsilat, anlaşılmış brüt ürün fiyatlarına göre oransal dağıtılır: tek ürünün kesin tahsilatı değildir.</p>
       {selected && <>

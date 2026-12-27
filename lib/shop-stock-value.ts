@@ -106,6 +106,21 @@ function chooseRate(override:number|null|undefined, product:number|null, platfor
   if (platform!=null) return {rate:platform,source:"platform" as const};
   return {rate:null,source:"unknown" as const};
 }
+type LotScenario = {
+  productId:number; units:number; cost:number;
+  ownerId:number|null; kind:"personal"|"shared"|"legacy-shared"|"unknown";
+  firstShare:number|null; payerParts:[string,number][];
+};
+type Allocation = { capital:number; profit:number; total:number };
+type Breakdown = Record<"personal"|"common"|"unknown"|"combined",Allocation>;
+const emptyAllocation=():Allocation=>({capital:0,profit:0,total:0});
+const emptyBreakdown=():Breakdown=>({personal:emptyAllocation(),common:emptyAllocation(),unknown:emptyAllocation(),combined:emptyAllocation()});
+const addAllocation=(breakdown:Breakdown,category:"personal"|"common"|"unknown",capital:number,profit:number)=>{
+  for(const key of [category,"combined"] as const) {
+    breakdown[key].capital+=capital; breakdown[key].profit+=profit; breakdown[key].total+=capital+profit;
+  }
+};
+const splitShare=(amount:number,share:number)=>Math.sign(amount)*Math.round(Math.abs(amount)*share/100);
 type RateChoice = ReturnType<typeof chooseRate>;
 type ProductProjection = {
   history: ReturnType<typeof summarize>; deduction: RateChoice; shipping: RateChoice;
@@ -121,6 +136,9 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
   let units = 0, cost = 0, unmatched = 0;
   const lotByProduct = new Map<number, Row>();
   const ownedLots: { ownerId:number; productId:number; units:number; cost:number }[]=[];
+  const scenarioLots: LotScenario[]=[];
+  const members=[...data.users].sort((a,b)=>a.id-b.id);
+  const knownMemberIds=new Set(members.map(m=>String(m.id)));
   for (const purchase of data.purchases) {
     for (const lot of purchase.lines) {
       const remaining = Math.max(0, lot.quantity - (lot.usedQuantity ?? 0));
@@ -137,15 +155,26 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
       const group = owners.get(owner) ?? { name: owner, units: 0, cost: 0 };
       group.units += remaining; group.cost += lineCost; owners.set(owner, group);
       const parts = paymentParts(purchase);
+      const paidParts:[string,number][]=[];
       if (lineCost && parts.length && purchase.total > 0) {
         let cumulative = 0, previous = 0;
         for (const [key, weight] of parts) {
           cumulative += weight;
           const next = Math.round(lineCost * cumulative / purchase.total);
           payers.set(key, (payers.get(key) ?? 0) + next - previous);
+          paidParts.push([key,next-previous]);
           previous = next;
         }
-      } else if (lineCost) payers.set("unknown", (payers.get("unknown") ?? 0) + lineCost);
+      } else if (lineCost) {
+        payers.set("unknown", (payers.get("unknown") ?? 0) + lineCost);
+        paidParts.push(["unknown",lineCost]);
+      }
+      const paidByBoth=members.length===2 && parts.length===2 && parts.every(([key,amount])=>knownMemberIds.has(key)&&amount>0)
+        && new Set(parts.map(([key])=>key)).size===2 && parts.reduce((sum,[,amount])=>sum+amount,0)===purchase.total;
+      const kind:LotScenario["kind"]=lot.ownerId!=null?"personal":lot.ownershipKind==="shared"?"shared":
+        lot.firstPartnerShare===50&&paidByBoth?"legacy-shared":"unknown";
+      scenarioLots.push({productId:lot.productId,units:remaining,cost:lineCost,ownerId:lot.ownerId??null,kind,
+        firstShare:lot.firstPartnerShare,payerParts:paidParts});
       units += remaining; cost += lineCost;
     }
   }
@@ -179,6 +208,44 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
     const receipt=sum("receipt");
     return [platform,{gross,pricedCost,pricedUnits,estimatedUnits,missingUnits:units-pricedUnits,deductions:receipt==null?null:gross-receipt,receipt,externalShipping:sum("externalShipping"),packing:sum("packing"),net:sum("net"),profit:sum("profit")}];
   })) as Record<StockPlatform,{gross:number; pricedCost:number; pricedUnits:number; estimatedUnits:number; missingUnits:number; deductions:number|null; receipt:number|null; externalShipping:number|null; packing:number|null; net:number|null; profit:number|null}>;
+  const partnerScenarios=Object.fromEntries(stockPlatforms.map(platform=>{
+    const partners=members.map(member=>({id:member.id,name:member.name,...emptyBreakdown()}));
+    const unassigned=emptyBreakdown();
+    let estimatedUnits=0,estimatedNet=0,estimatedCost=0,estimatedProfit=0;
+    let commonUnits=0,legacySharedUnits=0,unknownOwnerUnits=0,personalUnits=0;
+    for(const lot of scenarioLots){
+      const row=detailedRows.find(r=>r.id===lot.productId)!;
+      const projection=row.platforms[platform];
+      if(lot.kind==="legacy-shared")legacySharedUnits+=lot.units;
+      if(lot.kind==="legacy-shared"||lot.kind==="shared")commonUnits+=lot.units;
+      else if(lot.kind==="personal")personalUnits+=lot.units;
+      else unknownOwnerUnits+=lot.units;
+      if(projection.unitReceipt==null||projection.unitShipping==null||assumptions.packing==null||!safeInt(assumptions.packing))continue;
+      const amount=(projection.unitReceipt-projection.unitShipping-assumptions.packing)*lot.units;
+      const profit=amount-lot.cost;
+      estimatedUnits+=lot.units;estimatedNet+=amount;estimatedCost+=lot.cost;estimatedProfit+=profit;
+      const category=lot.kind==="personal"?"personal":lot.kind==="shared"||lot.kind==="legacy-shared"?"common":"unknown";
+      for(const [key,capital] of lot.payerParts){
+        const partner=partners.find(p=>String(p.id)===key);
+        addAllocation(partner??unassigned,category,capital,0);
+      }
+      if(lot.kind==="personal"){
+        addAllocation(partners.find(p=>p.id===lot.ownerId)??unassigned,category,0,profit);
+      }else if(category==="common"&&partners.length===2&&lot.firstShare!=null&&Number.isInteger(lot.firstShare)&&lot.firstShare>=0&&lot.firstShare<=100){
+        const first=splitShare(profit,lot.firstShare);
+        addAllocation(partners[0],category,0,first);
+        addAllocation(partners[1],category,0,profit-first);
+      }else{
+        addAllocation(unassigned,category,0,profit);
+      }
+    }
+    const assignedNet=partners.reduce((sum,p)=>sum+p.combined.total,0);
+    return [platform,{partners,unassigned,estimatedUnits,unestimatedUnits:units-estimatedUnits,estimatedNet,estimatedCost,estimatedProfit,
+      assignedNet,reconciliationDifference:estimatedNet-assignedNet-unassigned.combined.total,
+      commonUnits,legacySharedUnits,unknownOwnerUnits,personalUnits}];
+  })) as Record<StockPlatform,{partners:({id:number;name:string}&Breakdown)[];unassigned:Breakdown;
+    estimatedUnits:number;unestimatedUnits:number;estimatedNet:number;estimatedCost:number;estimatedProfit:number;assignedNet:number;
+    reconciliationDifference:number;commonUnits:number;legacySharedUnits:number;unknownOwnerUnits:number;personalUnits:number}>;
   const ownerProjections=data.users.map(user=>{
     const lots=ownedLots.filter(lot=>lot.ownerId===user.id);
     const platformResults=Object.fromEntries(stockPlatforms.map(platform=>{
@@ -194,5 +261,5 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
     })) as Record<StockPlatform,{net:number|null;profit:number|null;pricedUnits:number}>;
     return {name:user.name,units:lots.reduce((a,l)=>a+l.units,0),cost:lots.reduce((a,l)=>a+l.cost,0),platforms:platformResults};
   }).filter(owner=>owner.units>0);
-  return { units, cost, unmatched, ownerProjections, rows:detailedRows, owners: [...owners.values()], payers: [...payers].map(([key, amount]) => ({ name: key === "unpaid" ? "Ödenmemiş" : key === "unknown" ? "Ödeyen belirsiz" : userName(Number(key)), amount })), recordedPaid: [...payers].filter(([key]) => key !== "unknown" && key !== "unpaid").reduce((sum,[,v]) => sum+v,0), projections };
+  return { units, cost, unmatched, ownerProjections, partnerScenarios, rows:detailedRows, owners: [...owners.values()], payers: [...payers].map(([key, amount]) => ({ name: key === "unpaid" ? "Ödenmemiş" : key === "unknown" ? "Ödeyen belirsiz" : userName(Number(key)), amount })), recordedPaid: [...payers].filter(([key]) => key !== "unknown" && key !== "unpaid").reduce((sum,[,v]) => sum+v,0), projections };
 }
