@@ -265,3 +265,15 @@ test("ages only open sale payments from receipt, not later stock settlement", ()
   ], "2026-12-09");
   assert.deepEqual(pending.map(({ orderId, waitingDays, remaining }) => [orderId, waitingDays, remaining]), [[4, 8, 650], [7, 0, -450]]);
 });
+
+
+test("quote refuses future stock and repeated lines exceeding one lot, and keeps unpaid capital unassigned", () => {
+  const purchases = [{ date: "2026-12-02", total: 2000, payments: [{ payerId: 1, amount: 1000, date: "2026-12-02" }],
+    lines: [{ lotId: 1, productId: 1, quantity: 1, usedQuantity: 0, unitCost: 2000, firstPartnerShare: 50 }] }];
+  const line = { productId: 1, quantity: 1, agreedTotal: 5000 };
+  assert.equal(estimateQuote([line, line], purchases, 10000, 0, 1), null);
+  assert.equal(estimateQuote([line], purchases, 5000, 0, 1, undefined, 1, false, "2026-12-01"), null);
+  const result = estimateQuote([line], purchases, 5000, 0, 1);
+  assert.deepEqual(result.stock, [0, 0]);
+  assert.equal(result.unknownStock, 2000);
+});

@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { Activity, Archive, BarChart3, Boxes, Coins, CalendarDays, Check, Download, Heart, House, LogOut, Plus, Receipt, Settings, ShoppingBag, Sparkles, Users, Wallet, X } from "lucide-react";
 import { estimateQuote } from "@/lib/shop-quote";
 import { StockValuePage } from "./stock-value";
-import { allocate, calculatePartnership, outstandingSalePayments, type OrderRefund, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
+import { allocate, calculatePartnership, outstandingSalePayments, type OrderRefund, type ReturnShippingCost, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
 import { calculatePerformance, comparePlatforms, restockSuggestions, performanceTrend } from "@/lib/shop-performance";
 import { budgetPurchases, lastYear, stockoutDays, supplierStats, type WholesalePrice } from "@/lib/shop-planning";
 import { boughtTogether, tiedCapital, purchaseRecovery, previousPeriod, periodSummary } from "@/lib/shop-analytics";
@@ -19,7 +19,7 @@ type Purchase = {
   openingPayerId?: number | null; supplier?: string | null; orderedOn?: string | null; rejectedUnits?: number | null;
   payments: PurchasePayment[];
   lines: { lotId: number; productId: number; productName: string; quantity: number; unitCost: number;
-    usedQuantity: number; hasSalesHistory: boolean; firstPartnerShare: number | null; ownerId?: number | null }[];
+    usedQuantity: number; hasSalesHistory: boolean; firstPartnerShare: number | null; ownerId?: number | null; ownershipKind?: 'personal' | 'shared' | 'legacy' }[];
 };
 type OrderStatus = "pending" | "packed" | "cancelled" | "returned";
 type Order = {
@@ -33,6 +33,7 @@ type Order = {
   expectedReceipt: number; profit: number; actorId: number; receiptDate: string | null; receiptAmount: number | null;
   recipientId: number | null; returnSellable?: boolean | null; returnLines?: { productId: number; quantity: number }[];
   refunds?: OrderRefund[];
+  returnShippingCosts?: ReturnShippingCost[];
   lines: { lineId?: number; productId: number; productName: string; purchaseId: number; lotId: number; quantity: number; listPrice: number; agreedPrice: number;
     unitCost: number; cost?: number; firstPartnerShare: number | null }[];
 };
@@ -74,8 +75,10 @@ type Editor =
   | { type: "order-share"; order: Order; productId: number; lotId: number; productName: string }
   | { type: "partner-transfer"; senderId?: number; amount?: number; orderId?: number }
   | { type: "order-refund"; order: Order }
+  | { type: "order-return-shipping"; order: Order }
   | { type: "minimum-profit" }
   | { type: "partner-transfer-delete"; transfer: PartnerTransfer }
+  | { type: "partner-transfer-allocate"; transfer: PartnerTransfer }
   | { type: "settings"; defaultPacking: number }
   | { type: "stock-loss" }
   | { type: "stock-loss-delete"; loss: StockLoss }
@@ -188,8 +191,21 @@ function SectionHeader({ title, description, children }: { title: string; descri
 function AddButton({ children, onClick, primary = false }: { children: ReactNode; onClick: () => void; primary?: boolean }) {
   return <button className={primary ? "primary" : undefined} onClick={onClick}><Plus className="icon" aria-hidden="true" />{children}</button>;
 }
-function OrderActions({ order, open, compact = false }: { order: Order; open: (editor: Editor) => void; compact?: boolean }) {
+function linkedTransfers(shop: Shop, orderId: number) {
+  return (shop.partnerTransfers ?? []).filter(transfer => transfer.allocations?.some(link => link.orderId === orderId));
+}
+function LinkedOrderNotice({ transfers, open }: { transfers: PartnerTransfer[]; open: (editor: Editor) => void }) {
+  return <div className="stack">
+    <p className="listing-note">Bu satış bir ortak transferiyle eşleşmiş. Satışı, tahsilatı veya kârını değiştirmeden önce mevcut eşleşmeyi kaldır. Transferin kendisi kasadan silinmez.</p>
+    <div className="actions">{transfers.map(transfer => <button key={transfer.id} onClick={() => open({ type: "partner-transfer-allocate", transfer })}>{dateLabel(transfer.date)} · {money(transfer.amount)} · Eşleşmeyi düzenle</button>)}</div>
+  </div>;
+}
+function protectedSale(order: Order) {
+  return order.receiptDate != null || (order.refunds?.length ?? 0) > 0 || (order.returnShippingCosts?.length ?? 0) > 0 || order.status === "returned";
+}
+function OrderActions({ order, open, compact = false, linked = false }: { order: Order; open: (editor: Editor) => void; compact?: boolean; linked?: boolean }) {
   const active = order.status === "pending" || order.status === "packed";
+  if (linked) return <div className="actions"><span className="pill warning">Transferle eşleşmiş</span><button onClick={() => open({ type: "order-detail", order })}>Detay</button></div>;
   return <div className="actions">
     {order.status === "pending" && <button className="primary" onClick={() => open({ type: "order-status", order, status: "packed" })}>Paketlendi</button>}
     {!compact && active && order.receiptDate === null && <button onClick={() => open({ type: "receipt", order })}>Tahsilat gir</button>}
@@ -197,10 +213,10 @@ function OrderActions({ order, open, compact = false }: { order: Order; open: (e
     {!compact && active && !order.refunds?.length && <button className="danger" onClick={() => open({ type: "order-status", order, status: "cancelled" })}>İptal et</button>}
     {!compact && order.status === "packed" && <button className="danger" onClick={() => open({ type: "order-refund", order })}>İade kaydet</button>}
     <button onClick={() => open({ type: "order-detail", order })}>Detay</button>
-    {!compact && <button className="danger" onClick={() => open({ type: "order-delete", order })}>Sil</button>}
+    {!compact && (protectedSale(order) ? <span className="pill">Muhasebe geçmişi korunuyor</span> : <button className="danger" onClick={() => open({ type: "order-delete", order })}>Sil</button>)}
   </div>;
 }
-function OrderRow({ order, open, compact = false }: { order: Order; open: (editor: Editor) => void; compact?: boolean }) {
+function OrderRow({ order, open, compact = false, linked = false }: { order: Order; open: (editor: Editor) => void; compact?: boolean; linked?: boolean }) {
   const statusClass = order.status === "pending" ? "warning" : order.status === "packed" ? "ok" : "";
   return <article className="row">
     <div>
@@ -208,7 +224,7 @@ function OrderRow({ order, open, compact = false }: { order: Order; open: (edito
       <p className="subtle">{dateLabel(order.date)} · {order.lines.map(line => line.quantity + " × " + line.productName).join(", ")}</p>
       {!compact && <p><span className={"pill " + statusClass}>{statusLabel[order.status]}</span> <span className="subtle">{money(order.gross)}</span></p>}
     </div>
-    <OrderActions order={order} open={open} compact={compact}/>
+    <OrderActions order={order} open={open} compact={compact} linked={linked} />
   </article>;
 }
 function Dashboard({ data, open }: { data: Shop; open: (editor: Editor) => void }) {
@@ -245,7 +261,7 @@ function Dashboard({ data, open }: { data: Shop; open: (editor: Editor) => void 
     <div className="dashboard-grid">
       <div className="stack">
         <Panel title="Paketlenecek siparişler" meta={<span className="pill">{pending.length} sipariş</span>}>
-          {pending.length ? <div className="list">{pending.map(order => <OrderRow key={order.id} order={order} open={open} compact />)}</div> : <Empty>Paketleme bekleyen sipariş yok.</Empty>}
+          {pending.length ? <div className="list">{pending.map(order => <OrderRow key={order.id} order={order} open={open} compact linked={linkedTransfers(data, order.id).length > 0} />)}</div> : <Empty>Paketleme bekleyen sipariş yok.</Empty>}
         </Panel>
         <Panel title="Düşük stok" meta={<span className="pill warning">{lowStock.length} ürün</span>}>
           {lowStock.length ? <div className="list">{lowStock.map(product => <div className="row" key={product.id}><strong>{product.name}</strong><span className="pill warning">{product.stock} adet</span></div>)}</div> : <Empty>Düşük stoklu ürün yok.</Empty>}
@@ -282,7 +298,8 @@ function Products({ products, open }: { products: Product[]; open: (editor: Edit
     </article>)}</div> : <Empty>{products.length ? "Aramana uygun ürün bulunamadı." : "Henüz ürün kaydı yok. İlk ürünü ekleyerek başlayabilirsin."}</Empty>}
   </>;
 }
-function Orders({ orders, open }: { orders: Order[]; open: (editor: Editor) => void }) {
+function Orders({ data, open }: { data: Shop; open: (editor: Editor) => void }) {
+  const { orders } = data;
   const [status, setStatus] = useState("all");
   const [platform, setPlatform] = useState("all");
   const shown = orders.filter(order => (status === "all" || order.status === status) && (platform === "all" || order.platform === platform));
@@ -292,7 +309,7 @@ function Orders({ orders, open }: { orders: Order[]; open: (editor: Editor) => v
       <label>Platform<select value={platform} onChange={event => setPlatform(event.target.value)}><option value="all">Tüm platformlar</option><option>Dolap</option><option>Gardrops</option></select></label>
       <label>Durum<select value={status} onChange={event => setStatus(event.target.value)}><option value="all">Tüm durumlar</option>{Object.entries(statusLabel).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></label>
     </div>
-    <Panel title="Siparişler" meta={<span className="pill">{shown.length} sipariş</span>}>{shown.length ? <div className="list">{shown.map(order => <OrderRow key={order.id} order={order} open={open} />)}</div> : <Empty>{orders.length ? "Bu filtreye uyan sipariş yok." : "Henüz satış kaydı yok."}</Empty>}</Panel>
+    <Panel title="Siparişler" meta={<span className="pill">{shown.length} sipariş</span>}>{shown.length ? <div className="list">{shown.map(order => <OrderRow key={order.id} order={order} open={open} linked={linkedTransfers(data, order.id).length > 0} />)}</div> : <Empty>{orders.length ? "Bu filtreye uyan sipariş yok." : "Henüz satış kaydı yok."}</Empty>}</Panel>
   </>;
 }
 function Table({ headers, rows }: { headers: string[]; rows: ReactNode[][] }) {
@@ -359,7 +376,7 @@ function CashPage({ data, open }: { data: Shop; open: (editor: Editor) => void }
           const expense = expenses.get(item.id);
           const purchase = data.purchases.find(purchase => item.kind === "purchase" && purchase.id === item.id);
           const sale = (item.kind === "sale-cost" || item.kind === "refund") ? data.orders.find(order => order.id === item.id) : undefined;
-          const receiptWithRefund = item.kind === "receipt" ? data.orders.find(order => order.id === item.id && order.refunds?.some(refund => refund.amount > 0)) : undefined;
+          const receiptWithRefund = item.kind === "receipt" ? data.orders.find(order => order.id === item.id && (order.refunds?.some(refund => refund.amount > 0) || linkedTransfers(data, order.id).length > 0)) : undefined;
           const rowActions = sale || receiptWithRefund ? <button onClick={() => { const order = sale ?? receiptWithRefund; if (order) open({ type: "order-detail", order }); }}>Satışı aç</button> : item.kind === "expense"
             ? expense && expenseActions(expense)
             : purchase ? actions({ ...item, amount: -purchase.total }, { type: "purchase-payment", purchase })
@@ -424,8 +441,12 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
   const receivable = outstanding.reduce((sum, row) => sum + Math.max(0, row.remaining * receivableDirection), 0);
   const payable = outstanding.reduce((sum, row) => sum + Math.max(0, -row.remaining * receivableDirection), 0);
   const waitingRows = outstanding.filter(row => paymentFilter === "all" || ((row.remaining * receivableDirection > 0) === (paymentFilter === "receivable")));
-  const unlinkedPayments = (data.partnerTransfers ?? []).filter(transfer => transfer.date <= through).reduce((sum, transfer) =>
-    sum + Math.max(0, transfer.amount - (transfer.allocations ?? []).reduce((linked, part) => linked + part.amount, 0)), 0);
+  const unlinkedAmount = (transfer: PartnerTransfer) => Math.max(0, transfer.amount - (transfer.allocations ?? []).reduce((linked, part) => linked + part.amount, 0));
+  const unlinked = (data.partnerTransfers ?? []).filter(transfer => transfer.date <= through && unlinkedAmount(transfer) > 0);
+  const unlinkedPayments = unlinked.reduce((sum, transfer) => sum + unlinkedAmount(transfer), 0);
+  const unlinkedReceived = unlinked.filter(transfer => transfer.recipientId === user.id).reduce((sum, transfer) => sum + unlinkedAmount(transfer), 0);
+  const unlinkedSent = unlinked.filter(transfer => transfer.senderId === user.id).reduce((sum, transfer) => sum + unlinkedAmount(transfer), 0);
+  const corrections = data.audit.filter(entry => entry.action === "order-share-correction" && (entry.businessDate ?? entry.createdAt.slice(0, 10)) <= through);
   const transfers = (data.partnerTransfers ?? []).filter(transfer => transfer.date >= from && transfer.date <= through);
   const names = figures?.partners.map(partner => getMember(data.users, partner.id));
   const sender = figures && figures.partners[figures.firstBalance > 0 ? 1 : 0];
@@ -447,8 +468,8 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
       </div>
       {figures && names && sender && recipient ? <>
         <Panel title="Ortaklar arası bakiye">
-          <p>{figures.firstBalance === 0 ? "Kayıtlı işlemlerde açık bakiye yok."
-            : getMember(data.users, sender.id) + ", " + getMember(data.users, recipient.id) + " hesabına " + money(Math.abs(figures.firstBalance)) + " göndermeli."}</p>
+          <p className="listing-note"><strong>{figures.firstBalance === 0 ? "Kayıtlı işlemlerde açık bakiye yok."
+            : getMember(data.users, sender.id) + ", " + getMember(data.users, recipient.id) + " hesabına " + money(Math.abs(figures.firstBalance)) + " göndermeli."}</strong></p>
           <p className="subtle">{dateLabel(through)} dahil birikimli hesap. Başlangıç tarihi dönem özetini, satış listesini ve transferleri filtreler.</p>
           <Table headers={["Ödeme kalemi", "Yön", "Tutar"]} rows={[
             ["Stok maliyeti iadesi", paymentDirection(figures.balance.stock), money(Math.abs(figures.balance.stock))],
@@ -466,6 +487,11 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
           {figures.awaitingStockPayments.size > 0 && <p className="subtle">{figures.awaitingStockPayments.size} tahsilat stok ödemesi girilince bölüşüme dahil olur.</p>}
           {figures.awaitingLossPayments > 0 && <p className="subtle">{figures.awaitingLossPayments} hasar/kayıp kaydı stok ödemesi tamamlanınca ortak bakiyesine yansır.</p>}
           {figures.excludedReceipts > 0 && <p className="subtle">İptal ve iadelere ait {money(figures.excludedReceipts)} tahsilat bölüşüm dışında.</p>}
+          {figures.unassignedReturnShipping.size > 0 && <div className="stack">
+            <p className="listing-note">{figures.unassignedReturnShipping.size} eski iade/iptal kaydında kargo bedelinin kim tarafından ödendiği veya zararın kime ait olduğu doğrulanmamış. Geçmiş tutarlar otomatik değiştirilmedi. Satış detayında incele; önceden kaydedilmiş bir tutarı ek kargo olarak yeniden girme.</p>
+            <div className="actions">{data.orders.filter(order => figures.unassignedReturnShipping.has(order.id)).map(order =>
+              <button key={order.id} onClick={() => open({ type: "order-detail", order })}>{order.platform} · {order.reference || "#" + order.id}</button>)}</div>
+          </div>}
           {figures.unassignedExpenses > 0 && <p className="subtle">{figures.unassignedExpenses} giderin payı boş. Kasa ve Giderler ekranından pay girerek bölüşüme dahil edebilirsin.</p>}
           {figures.missingShares.size > 0 && <div className="stack">
             <p className="subtle">Payı eksik satışlar. Oranları satış detayında tamamla.</p>
@@ -473,24 +499,48 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
               <button key={order.id} onClick={() => open({ type: "order-detail", order })}>{order.platform} · {order.reference || "#" + order.id}</button>)}</div>
           </div>}
         </Panel>
-        <Panel title="Bekleyen ortak ödemeleri">
+        {corrections.length > 0 && <Panel title="Geçmiş satış payı düzeltmeleri">
+          <p className="subtle">Onaylı kâr payı düzeltmesi yeni bir para girişi veya transfer değildir. Düzeltilen satışın kârı yeniden hesaplanır ve yukarıdaki gerçek net bakiyeye otomatik yansır. Aşağıdan ilgili satışın güncel payını ve işlem geçmişini görebilirsin.</p>
+          <Table headers={["Satış", "Satış tarihi", "Düzeltilmiş pay", "İşlem"]} rows={corrections.map(entry => {
+            const order = ordersById.get(entry.entityId);
+            return [
+              order ? order.platform + " · " + (order.reference || "#" + order.id) : "#" + entry.entityId,
+              dateLabel(entry.businessDate ?? entry.createdAt.slice(0, 10)),
+              order ? [...new Set(order.lines.map(line => line.firstPartnerShare == null ? "Belirsiz" : shareLabel(data.users, line.firstPartnerShare)))].join(" / ") : "—",
+              order ? <button key={entry.id} onClick={() => open({ type: "order-detail", order })}>Satış geçmişi</button> : "—",
+            ];
+          })} />
+        </Panel>}
+        <Panel title="Satış bazında bekleyen eşleşmeler">
           <div className="form form-row">
-            <div><strong>Bana gelecek: {money(receivable)}</strong><br /><span className="subtle">Ben ödeyeceğim: {money(payable)}</span></div>
+            <div><strong>Satış bazında eşleşmemiş alacak: {money(receivable)}</strong><br /><span className="subtle">Satış bazında eşleşmemiş borç: {money(payable)}</span></div>
             <label>Göster<select value={paymentFilter} onChange={event => setPaymentFilter(event.target.value as typeof paymentFilter)}>
               <option value="all">Tüm bekleyenler</option><option value="receivable">Bana gelecek</option><option value="payable">Ben ödeyeceğim</option>
             </select></label>
           </div>
-          <p className="subtle">Bekleme, tahsilat tarihinden {dateLabel(through)} tarihine kadar sayılır. Eski açık satışlar da görünür. Tutarları yalnızca satışa bağlanan transferler düşürür.</p>
-          {unlinkedPayments > 0 && <p className="subtle">{money(unlinkedPayments)} tutarında satışa bağlanmamış transfer genel bakiyeye yansıyor; burada hangi satıştan düşüleceği bilinmiyor. Eski bir transferi tekrar kaydetme.</p>}
-          {waitingRows.length ? <Table headers={["Satış", "Tahsilat tarihi", "Bekleme", "Kalan ödeme", "İşlem"]} rows={waitingRows.map(row => {
+          <p className="subtle">Bekleme tahsilat tarihinden {dateLabel(through)} tarihine kadar sayılır. Satış satırlarında yalnızca o satışla eşleşen ödemeler düşülür. Bunlar genel net bakiye değildir; giderler ve diğer transferler de gerçek net bakiyeyi etkiler.</p>
+          {unlinkedPayments > 0 && <div className="stack">
+            <div className="listing-note" role="status">
+              <strong>Önce eski transferleri eşleştir</strong>
+              <p>Satışlarla eşleşmemiş kayıtlı transferler: {money(unlinkedPayments)}.</p>
+              <p>Önceden aldığın: {money(unlinkedReceived)} · Önceden gönderdiğin: {money(unlinkedSent)}. Bu ödemeler zaten net bakiyeye dahil; yeniden ödeme kaydetme.</p>
+            </div>
+            <Table headers={["Transfer", "Yön", "Eşleşmemiş tutar", "İşlem"]} rows={unlinked.map(transfer => [
+              dateLabel(transfer.date), getMember(data.users, transfer.senderId) + " → " + getMember(data.users, transfer.recipientId),
+              money(unlinkedAmount(transfer)), <button key={transfer.id} onClick={() => open({ type: "partner-transfer-allocate", transfer })}>Mevcut transferi eşleştir</button>,
+            ])} />
+          </div>}
+          <div className="form-totals"><div className="inline"><span>Gerçek net bakiye (tüm transferler dahil)</span><strong>{paymentCell(figures.firstBalance)}</strong></div></div>
+          {waitingRows.length ? <Table headers={["Satış", "Tahsilat tarihi", "Bekleme", "Eşleşmemiş tutar", "İşlem"]} rows={waitingRows.map(row => {
             const order = ordersById.get(row.orderId);
             return [
               order ? <button key={row.orderId} onClick={() => open({ type: "order-detail", order })}>{order.platform} · {order.reference || "#" + row.orderId}</button> : "#" + row.orderId,
               dateLabel(row.receiptDate),
               <strong key={"age-" + row.orderId}>{row.waitingDays === 0 ? "Bugün" : row.waitingDays + " gündür"}</strong>,
               paymentCell(row.remaining),
-              <button key={"pay-" + row.orderId} onClick={() => open({ type: "partner-transfer", orderId: row.orderId,
-                senderId: figures.partners[row.remaining > 0 ? 1 : 0].id, amount: Math.abs(row.remaining) })}>Yeni ödeme bağla</button>,
+              unlinkedPayments > 0 ? <span className="subtle" key={"pay-" + row.orderId}>Önce mevcut transferleri eşleştir</span> :
+                <button key={"pay-" + row.orderId} onClick={() => open({ type: "partner-transfer", orderId: row.orderId,
+                  senderId: figures.partners[row.remaining > 0 ? 1 : 0].id, amount: Math.abs(row.remaining) })}>Yeni ödeme kaydet</button>,
             ];
           })} /> : <Empty>Bu seçimde açık satış ödemesi yok.</Empty>}
         </Panel>
@@ -507,8 +557,8 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
                   dateLabel(row.date), paymentCell(row.stock), paymentCell(row.profit), paymentCell(row.adjustments), paymentCell(row.total),
                   money(Math.abs(row.matched)),
                   row.remaining && figures ? <div key={row.orderId}>{paymentCell(row.remaining)}<br />
-                    <button onClick={() => open({ type: "partner-transfer", orderId: row.orderId,
-                      senderId: figures.partners[row.remaining > 0 ? 1 : 0].id, amount: Math.abs(row.remaining) })}>Ödeme bağla</button>
+                    {unlinkedPayments > 0 ? <span className="subtle">Önce mevcut transferleri eşleştir</span> : <button onClick={() => open({ type: "partner-transfer", orderId: row.orderId,
+                      senderId: figures.partners[row.remaining > 0 ? 1 : 0].id, amount: Math.abs(row.remaining) })}>Yeni ödeme kaydet</button>}
                   </div> : "Kapandı",
                 ];
               })} />
@@ -545,7 +595,10 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
             rows={transfers.map(transfer => [dateLabel(transfer.date), getMember(data.users, transfer.senderId),
               getMember(data.users, transfer.recipientId), money(transfer.amount),
               transfer.allocations?.map(link => (ordersById.get(link.orderId)?.reference || "#" + link.orderId) + " · " + money(link.amount)).join(" / ") || "—", transfer.note || "—",
-              <button className="danger" key={transfer.id} onClick={() => open({ type: "partner-transfer-delete", transfer })}>Sil</button>])} />
+              <div className="actions" key={transfer.id}>
+                <button onClick={() => open({ type: "partner-transfer-allocate", transfer })}>Eşleşmeyi düzenle</button>
+                <button className="danger" onClick={() => open({ type: "partner-transfer-delete", transfer })}>Sil</button>
+              </div>])} />
             : <Empty>Bu dönemde transfer kaydı yok.</Empty>}
         </Panel>
       </> : <p className="form-error" role="alert">Geçerli bir başlangıç ve bitiş tarihi seç.</p>}
@@ -1180,7 +1233,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const [lines, setLines] = useState<DraftLine[]>(() => {
     if (purchaseToEdit) return purchaseToEdit.lines.map((line, index) => ({
       id: index + 1, productId: String(line.productId), quantity: String(line.quantity), priceOverride: moneyInput(line.unitCost), original: line,
-      firstPartnerShare: line.firstPartnerShare == null ? "" : String(line.firstPartnerShare), ownerId: line.ownerId == null ? "" : String(line.ownerId),
+      firstPartnerShare: line.firstPartnerShare == null ? "" : String(line.firstPartnerShare), ownerId: line.ownerId == null ? line.ownershipKind === "shared" ? "" : "legacy" : String(line.ownerId),
     }));
     if (orderToEdit) return orderProducts(orderToEdit).map((line, index) => ({
       id: index + 1, productId: String(line.productId), quantity: String(line.quantity),
@@ -1191,6 +1244,8 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   });
   const nextLineId = useRef(lines.length + 1);
   const [platform, setPlatform] = useState<Platform>(orderToEdit?.platform ?? "Dolap");
+  const [selectedDate, setSelectedDate] = useState(purchaseToEdit?.date ?? orderToEdit?.date ?? today());
+  const [reference, setReference] = useState(orderToEdit?.reference ?? "");
   const [total, setTotal] = useState("");
   const [saleTotal, setSaleTotal] = useState(orderToEdit ? moneyInput(orderToEdit.gross) : "");
   const [pricingMode, setPricingMode] = useState<"individual" | "bundle">(orderToEdit ? "bundle" : "individual");
@@ -1219,6 +1274,12 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
     const price = line.priceOverride ?? (!purchase && listPrice !== undefined ? moneyInput(listPrice) : "");
     return { line, product, listPrice, price };
   });
+  const duplicateCandidates = !purchase && !orderToEdit && !reference.trim() && rows.every(({ line }) => line.productId && /^[1-9]\d*$/.test(line.quantity))
+    ? shop.orders.filter(order => {
+      if (order.status === "cancelled" || order.status === "returned" || order.platform !== platform || order.date !== selectedDate || order.reference?.trim()) return false;
+      const old = orderProducts(order);
+      return old.length === rows.length && rows.every(({ line }) => old.some(item => item.productId === Number(line.productId) && item.quantity === Number(line.quantity)));
+    }) : [];
   const sum = rows.reduce((amount, { line, price }) => amount + Number(line.quantity) * (toMoney(price) || 0), 0);
   const listTotal = rows.reduce((amount, { line, listPrice }) => amount + Number(line.quantity) * (listPrice ?? 0), 0);
   const gross = usesSaleTotal ? toMoney(saleTotal) : sum;
@@ -1245,7 +1306,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const quote = !orderToEdit && canPreviewPrices && Number.isSafeInteger(net) && Number.isSafeInteger(toMoney(packing))
     ? estimateQuote(rows.map(({ line }, i) => ({ productId: Number(line.productId), quantity: Number(line.quantity),
       lotId: line.lotId ? Number(line.lotId) : undefined, agreedTotal: agreedTotals[i] })), shop.purchases, net, toMoney(packing), quoteUsers[0].id,
-      undefined, sellerId, otherOwnerGetsProfit)
+      undefined, sellerId, otherOwnerGetsProfit, selectedDate)
     : null;
   const minimumProfit = shop.settings.minimumSaleProfit ?? 0;
   if (!products.length) return <div className="stack">
@@ -1266,14 +1327,14 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
         id: purchaseToEdit.id, revision: purchaseToEdit.revision, name, date, total: sum, ...purchaseDetails,
         lines: baseLines.map(({ price, ...line }, index) => ({ ...line, unitCost: price, lotId: lines[index].original?.lotId,
         firstPartnerShare: lines[index].firstPartnerShare == null || lines[index].firstPartnerShare === "" ? undefined : Number(lines[index].firstPartnerShare),
-          ownerId: lines[index].ownerId ? Number(lines[index].ownerId) : null })),
+          ownerId: lines[index].ownerId === "legacy" ? undefined : lines[index].ownerId ? Number(lines[index].ownerId) : null })),
       };
       const amount = opening ? sum : requiredMoney(total);
       if (amount !== sum) throw new Error("Kutu toplamı, ürün satırlarının toplamıyla eşleşmeli.");
       return {
         name, date, total: amount, ...purchaseDetails,
         lines: baseLines.map(({ price, ...line }, index) => ({ ...line, unitCost: price, firstPartnerShare: lines[index].firstPartnerShare == null || lines[index].firstPartnerShare === "" ? undefined : Number(lines[index].firstPartnerShare),
-          ownerId: lines[index].ownerId ? Number(lines[index].ownerId) : null })),
+          ownerId: lines[index].ownerId === "legacy" ? undefined : lines[index].ownerId ? Number(lines[index].ownerId) : null })),
         payment: paid ? paymentPayload(data, sum, shop.users) : undefined,
       };
     }
@@ -1291,7 +1352,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   })}>
     <div className="form-row">
       {purchase ? <label>Kutu adı<input name="name" defaultValue={purchaseToEdit?.name} maxLength={120} required /></label> : <label>Platform<select name="platform" value={platform} onChange={event => setPlatform(event.target.value as Platform)}><option>Dolap</option><option>Gardrops</option></select></label>}
-      <DateField label={purchase ? opening ? "Stok başlangıç tarihi" : "Teslim / alım tarihi" : "Satış tarihi"} value={purchaseToEdit?.date ?? orderToEdit?.date} />
+      <label>{purchase ? opening ? "Stok başlangıç tarihi" : "Teslim / alım tarihi" : "Satış tarihi"}<input type="date" name="date" min="2000-01-01" value={selectedDate} onChange={event => setSelectedDate(event.target.value)} required /></label>
     </div>
     {opening && <div className="stack">
       <MemberField label="Alımı daha önce ödeyen ortak" name="openingPayerId" users={shop.users} defaultId={purchaseToEdit?.openingPayerId ?? user.id} />
@@ -1319,7 +1380,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
     </fieldset>}
     {orderToEdit?.sellerId != null && <p className="subtle">Satışı yapan: {getMember(shop.users, orderToEdit.sellerId)}{orderToEdit.otherOwnerGetsProfit && " · Diğer ortağın malında kâr %100 sahibine"}</p>}
     {orderToEdit?.personalSellerId != null && <p className="subtle">Kişisel satış · Kâr payı: {shop.users.find(member => member.id === orderToEdit.personalSellerId)?.name} %100</p>}
-    {!purchase && <label>Sipariş numarası veya referans (isteğe bağlı)<input name="reference" defaultValue={orderToEdit?.reference ?? ""} maxLength={100} /></label>}
+    {!purchase && <label>Sipariş numarası veya referans (isteğe bağlı)<input name="reference" value={reference} onChange={event => setReference(event.target.value)} maxLength={100} /></label>}
     {!purchase && <label>Fiyat ve indirim yöntemi<select value={pricingMode} onChange={event => {
       const next = event.target.value as "individual" | "bundle";
       if (next === "bundle" && !saleTotal.trim() && sum > 0) setSaleTotal(moneyInput(sum));
@@ -1345,12 +1406,14 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
         </div>
         {purchase && <label>Mal kimin?<select required value={line.ownerId === "" ? "shared" : line.ownerId ?? ""} onChange={event => updateLine(line.id, { ownerId: event.target.value === "shared" ? "" : event.target.value, ...(event.target.value === "shared" && !line.firstPartnerShare ? { firstPartnerShare: "50" } : {}) })}>
           <option value="" disabled>Mal sahibini seç</option>
+          {line.original?.ownershipKind !== "shared" && line.original?.ownerId == null && line.original && <option value="legacy">Eski kayıt · sahiplik doğrulanmadı</option>}
           <option value="shared">Gerçekten ortak mal · kâr paylaşılır</option>
           {shop.users.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
         </select></label>}
         {purchase && line.ownerId === "" && <ShareField users={shop.users} name={"share-" + line.id} value={line.firstPartnerShare == null || line.firstPartnerShare === "" ? null : Number(line.firstPartnerShare)} required={!line.original}
           onChange={share => updateLine(line.id, { firstPartnerShare: share })} />}
-        {purchase && line.ownerId && <p className="subtle">Bu kişisel malın sahibi. Sahibi kendi malını satarsa kârın tamamı ona kalır; diğer ortak satarsa kâr seçime göre bölünür. Alışı ödeyen ayrı kaydedilir. Sahiplik değişikliği geçmiş satış paylarını değiştirmez.</p>}
+        {purchase && line.ownerId === "legacy" && <p className="listing-note">Bu eski kaydın gerçek sahibi doğrulanmadı. Değerini değiştirmeden diğer alanları düzenleyebilirsin; kişisel veya ortak mal olduğunu biliyorsan yukarıdan seç.</p>}
+        {purchase && line.ownerId && line.ownerId !== "legacy" && <p className="subtle">Bu kişisel malın sahibi. Sahibi kendi malını satarsa kârın tamamı ona kalır; diğer ortak satarsa kâr seçime göre bölünür. Alışı ödeyen ayrı kaydedilir. Sahiplik değişikliği geçmiş satış paylarını değiştirmez.</p>}
         {line.original?.hasSalesHistory && <p className="subtle">Satış veya hasar/kayıp kayıtlarında kullanılan {line.original.usedQuantity} adet · Ürün ve birim maliyet işlem geçmişi nedeniyle sabit.</p>}
         {!purchase && product && <label>Stok partisi<select value={line.lotId ?? ""} onChange={event => updateLine(line.id, { lotId: event.target.value })}>
           <option value="">{orderToEdit ? "Otomatik · mevcut partileri önceliklendir" : "Otomatik · önce en eski parti"}</option>
@@ -1364,6 +1427,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
         {lines.length > 1 && !line.original?.hasSalesHistory && <div className="actions"><button className="danger" type="button" onClick={() => setLines(active => active.filter(other => other.id !== line.id))}>Satırı kaldır</button></div>}
       </fieldset>
     ))}
+    {duplicateCandidates.length > 0 && <p className="listing-note" role="status">Aynı gün, platform ve ürün/adetlerle referanssız {duplicateCandidates.length} satış daha var ({duplicateCandidates.map(order => "#" + order.id).join(", ")}). Mükerrer kayıt olmadığını kontrol et. Ayrı sipariş ise kaydedebilirsin.</p>}
     {canAddLine && <div className="actions"><button type="button" onClick={() => {
       const id = nextLineId.current++;
       setLines(active => [...active, { id, productId: "", quantity: "1", priceOverride: null }]);
@@ -1406,8 +1470,8 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
         {usesNet && shippingPayer && <p className="subtle">Cepten ödenen kargoyu net tutardan düşülmüş olarak gir. Bankaya beklenen ödeme bu kargo kadar artar.</p>}
       </details>
       <label>Paketleme maliyeti (₺)<input inputMode="decimal" maxLength={13} value={packing} onChange={event => setPacking(event.target.value)} required /></label>
-      <SaleCostPayer label="Paketlemeyi cebinden ödeyen" name="packingPayerId" users={shop.users} payerId={orderToEdit?.packingPayerId} />
-      <p className="subtle">Ortak seçtiğin tutarlar kasaya satış masrafı olarak işlenir. Önceden gider olarak girdiğin ambalaj için boş bırak.</p>
+      <SaleCostPayer label="Paketlemeyi ayrıca cebinden ödeyen (isteğe bağlı)" name="packingPayerId" users={shop.users} payerId={orderToEdit?.packingPayerId} />
+      <p className="subtle">Paketleme maliyeti standart tahmin olarak satış kârından düşülür. Yalnız bu sipariş için gerçekten ayrıca ödendi ve önceden gider yazılmadıysa ödeyeni seç; o zaman kasada satış masrafı ve ortaklar hesabında ödeme oluşur. Önceden gider yazılan ambalaj veya sadece tahmin için boş bırak.</p>
       <div className="form-totals" aria-live="polite">
         <div className="inline"><span>Liste toplamı</span><strong>{money(listTotal)}</strong></div>
         <div className="inline"><span>Brüt satış</span><strong>{Number.isFinite(gross) ? money(gross) : "—"}</strong></div>
@@ -1442,11 +1506,12 @@ function orderProducts(order: Order) {
 
 function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (editor: Editor) => void }) {
   const { users, audit } = shop;
+  const transfers = linkedTransfers(shop, order.id);
   const actions: Record<string, string> = {
     order: "Satış kaydedildi", "order-status": "Durum güncellendi", receipt: "Tahsilat kaydedildi",
     "receipt-edit": "Tahsilat düzenlendi", "receipt-delete": "Tahsilat silindi",
     "order-share": "Eksik pay oranı kaydedildi", "order-share-correction": "Geçmiş kâr payı onayla düzeltildi",
-    "order-edit": "Satış düzenlendi", "order-refund": "Ürün iadesi kaydedildi",
+    "order-edit": "Satış düzenlendi", "order-refund": "Ürün iadesi kaydedildi", "order-return-shipping": "Ek iade / iptal kargosu kaydedildi",
   };
   const history = audit.filter(item => item.entityId === order.id && Object.hasOwn(actions, item.action));
   const shares = new Map(order.lines.map(line => [line.lotId + ":" + line.firstPartnerShare, line]));
@@ -1475,7 +1540,7 @@ function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (e
     <Table headers={["Ürün / Stok alımı", "Satıştaki ortaklık payı"]} rows={[...shares.values()].map(line => [
       line.productName + " · #" + line.purchaseId,
       line.firstPartnerShare == null
-        ? <button key={line.lotId} onClick={() => open({ type: "order-share", order, productId: line.productId, lotId: line.lotId, productName: line.productName })}>Pay oranını gir</button>
+        ? transfers.length > 0 ? "Önce transfer eşleşmesini kaldır" : <button key={line.lotId} onClick={() => open({ type: "order-share", order, productId: line.productId, lotId: line.lotId, productName: line.productName })}>Pay oranını gir</button>
         : shareLabel(users, line.firstPartnerShare),
     ])} />
     <div className="form-totals">
@@ -1483,7 +1548,19 @@ function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (e
     </div>
     <p className="subtle">Ekleyen {getMember(users, order.actorId)}</p>
     {order.shippingPayerId != null && <p>Kargoyu ödeyen {getMember(users, order.shippingPayerId)}</p>}
-    {order.packingPayerId != null && <p>Paketlemeyi ödeyen {getMember(users, order.packingPayerId)}</p>}
+    {order.packingPayerId != null ? <p>Paketlemeyi ödeyen {getMember(users, order.packingPayerId)}</p> : order.packing > 0 && <p className="subtle">Paketleme tahmini maliyet: {money(order.packing)} · Ayrı nakit ödeme kaydedilmemiş.</p>}
+    {!!order.returnShippingCosts?.length && <Panel title="Ek iade / iptal kargosu">
+      <Table headers={["Tarih", "Tutar", "Ödeyen", "Zararı karşılayan"]} rows={order.returnShippingCosts.map(cost => [
+        dateLabel(cost.date), money(cost.amount), cost.payerId == null ? "Belirsiz" : getMember(users, cost.payerId),
+        cost.firstPartnerShare == null ? "Belirsiz" : shareLabel(users, cost.firstPartnerShare),
+      ])} />
+    </Panel>}
+    {transfers.length > 0 && <LinkedOrderNotice transfers={transfers} open={open} />}
+    {protectedSale(order) && <p className="subtle">Tahsilat, iade veya kargo masrafı geçmişi bulunan satış doğrudan silinmez. Gerekirse uygun muhasebe kaydını açıkça düzelt.</p>}
+    {!transfers.length && (order.status === "cancelled" || order.status === "returned" || !!order.refunds?.length) && <div className="actions">
+      <button onClick={() => open({ type: "order-return-shipping", order })}>Ek iade / iptal kargo bedeli kaydet</button>
+    </div>}
+    {history.some(item => item.action === "order-share-correction") && <p className="listing-note">Kâr payı onayla düzeltildi. Bu düzeltme yeni bir tahsilat veya transfer oluşturmadan ortak bakiyesini günceller.</p>}
     {!!history.length && <div>
       <h3>İşlem geçmişi</h3>
       <Table headers={["Tarih", "İşlem", "Durum", "İşlemi yapan"]} rows={history.map(item => [
@@ -1499,7 +1576,7 @@ function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (e
       : order.returnSellable ? "Satılabilir olarak kaydedilen adetler stoğa geri eklendi." : "İade stoğa eklenmedi."}</p>}
     {(order.status === "pending" || order.status === "packed") && <>
       <p className="listing-note"><Sparkles className="icon" aria-hidden="true" /> {order.platform === "Dolap" ? "Gardrops" : "Dolap"} ilanındaki ürün adedini kontrol et.</p>
-      <OrderActions order={order} open={open} />
+      <OrderActions order={order} open={open} linked={transfers.length > 0} />
     </>}
   </div>;
 }
@@ -1534,7 +1611,40 @@ function RefundHistory({ order }: { order: Order }) {
   </Panel>;
 }
 
-function RefundForm({ order, busy, save }: { order: Order; busy: boolean; save: Save }) {
+function returnShippingPayload(data: FormData) {
+  const amount = requiredMoney(field(data, "returnShippingAmount") || "0");
+  if (!amount) return {};
+  const payer = field(data, "returnShippingPayerId");
+  const share = field(data, "returnShippingShare");
+  if (!payer) throw new Error("Ek iade/iptal kargosunu cebinden ödeyen kişiyi seç.");
+  if (!share) throw new Error("Kargo zararını kimin karşılayacağını seç.");
+  return { returnShippingAmount: amount, returnShippingPayerId: Number(payer), returnShippingShare: Number(share) };
+}
+function ReturnShippingFields({ order, users }: { order: Order; users: Member[] }) {
+  const [amount, setAmount] = useState("0,00");
+  const [first, second] = [...users].sort((a, b) => a.id - b.id);
+  const seller = order.sellerId ?? order.personalSellerId;
+  const defaultShare = seller === first.id ? "100" : seller === second.id ? "0" : "";
+  const positive = toMoney(amount) > 0;
+  return <fieldset className="line-editor">
+    <legend>Ek iade / iptal kargosu (isteğe bağlı)</legend>
+    <label>Bu işlem yüzünden ayrıca ödenen kargo (₺)<input name="returnShippingAmount" inputMode="decimal" value={amount} onChange={event => setAmount(event.target.value)} maxLength={13} required /></label>
+    <p className="subtle">Mevcut satışta veya giderlerde zaten kaydedilen tutarı tekrar yazma. Sadece gerçekten ek olarak cepten ödenen kargoyu gir.</p>
+    {positive && <>
+      <label>Kargoyu cebinden kim ödedi?<select name="returnShippingPayerId" defaultValue="" required>
+        <option value="" disabled>Ödeyeni seç</option>{users.map(user => <option key={user.id} value={user.id}>{user.name}</option>)}
+      </select></label>
+      <label>Zararı kim karşılayacak?<select name="returnShippingShare" defaultValue={defaultShare} required>
+        <option value="" disabled>Zararı karşılayanı seç</option>
+        <option value="100">{first.name} %100{seller === first.id ? " · Satıcı (varsayılan)" : ""}</option>
+        <option value="50">%50 / %50 ortak</option>
+        <option value="0">{second.name} %100{seller === second.id ? " · Satıcı (varsayılan)" : ""}</option>
+      </select></label>
+      {seller == null && <p className="subtle">Bu eski satışın satıcısı bilinmiyor. Zararı kimin karşılayacağını açıkça seç; kaydı giren kişi otomatik satıcı sayılmaz.</p>}
+    </>}
+  </fieldset>;
+}
+function RefundForm({ order, users, busy, save }: { order: Order; users: Member[]; busy: boolean; save: Save }) {
   const products = orderProducts(order).map(product => ({ ...product, quantity: product.quantity - (order.refunds ?? [])
     .filter(refund => refund.productId === product.productId).reduce((sum, refund) => sum + refund.quantity, 0) })).filter(product => product.quantity > 0);
   return <form className="form" onSubmit={event => save(event, "order-refund", data => {
@@ -1544,7 +1654,7 @@ function RefundForm({ order, busy, save }: { order: Order; busy: boolean; save: 
     }));
     if (lines.some(line => !line.quantity && (line.amount || line.restocked))) throw new Error("Tutar veya stok girdiğin ürünün iade adedini de yaz.");
     if (!lines.some(line => line.quantity)) throw new Error("İade edilen en az bir ürün seç.");
-    return { id: order.id, revision: order.revision, date: field(data, "date"), lines: lines.filter(line => line.quantity) };
+    return { id: order.id, revision: order.revision, date: field(data, "date"), lines: lines.filter(line => line.quantity), ...returnShippingPayload(data) };
   })}>
     <p className="subtle">Yalnızca iade edilen ürünleri doldur. Ödenen iade, satışın tahsilat hesabından düşülür. Satılabilir adet seçili satış partilerine geri eklenir.</p>
     {products.map(product => <fieldset className="line-editor" key={product.productId}>
@@ -1556,6 +1666,7 @@ function RefundForm({ order, busy, save }: { order: Order; busy: boolean; save: 
       <AmountField name={"refund-" + product.productId} label="Bu ürün için ödenen iade (₺)" value="0,00" />
     </fieldset>)}
     <DateField label="İade tarihi" />
+    <ReturnShippingFields order={order} users={users} />
     <SaveButton busy={busy}>İadeyi kaydet</SaveButton>
   </form>;
 }
@@ -1612,6 +1723,60 @@ function TransferForm({ editor, shop, user, busy, save }: {
   </form>;
 }
 
+function TransferAllocationForm({ transfer, shop, busy, save }: {
+  transfer: PartnerTransfer; shop: Shop; busy: boolean; save: Save;
+}) {
+  const existing = transfer.allocations ?? [];
+  const [allocations, setAllocations] = useState<Record<number, string>>(() =>
+    Object.fromEntries(existing.map(link => [link.orderId, moneyInput(link.amount)])));
+  // The transfer is not recreated. Exclude only its old links when previewing the replacement.
+  const preview = calculatePartnership({ ...shop, partnerTransfers: shop.partnerTransfers.map(current =>
+    current.id === transfer.id ? { ...current, allocations: [] } : current)
+  }, "1900-01-01", "9999-12-31");
+  const direction = transfer.senderId === preview.partners[0].id ? -1 : 1;
+  const eligible = preview.saleSettlements.filter(row => row.date <= transfer.date && row.remaining * direction > 0)
+    .sort((a, b) => a.receiptDate.localeCompare(b.receiptDate) || a.orderId - b.orderId);
+  const allowed = new Map(eligible.map(row => [row.orderId, Math.abs(row.remaining)]));
+  const invalid = existing.filter(link => !allowed.has(link.orderId));
+  const total = eligible.reduce((sum, row) => sum + (toMoney(allocations[row.orderId] ?? "") || 0), 0);
+  const over = total > transfer.amount || eligible.some(row => {
+    const input = allocations[row.orderId]?.trim();
+    return !!input && (!Number.isSafeInteger(toMoney(input)) || toMoney(input) > Math.abs(row.remaining));
+  });
+  return <form className="form" onSubmit={event => save(event, "partner-transfer-allocate", () => {
+    const links = eligible.flatMap(row => {
+      const input = allocations[row.orderId]?.trim();
+      if (!input) return [];
+      const amount = requiredMoney(input);
+      if (amount > Math.abs(row.remaining)) throw new Error("Tutar, satışın eşleşmemiş borcunu aşamaz.");
+      return amount > 0 ? [{ orderId: row.orderId, amount }] : [];
+    });
+    if (links.reduce((sum, link) => sum + link.amount, 0) > transfer.amount) throw new Error("Eşleşen tutar mevcut transferi aşamaz.");
+    return { id: transfer.id, allocations: links, expectedAllocations: existing };
+  })}>
+    <div className="form-totals">
+      <div className="inline"><span>Mevcut transfer · {dateLabel(transfer.date)}</span><strong>{money(transfer.amount)}</strong></div>
+      <div className="inline"><span>Gönderen → Alan</span><strong>{getMember(shop.users, transfer.senderId)} → {getMember(shop.users, transfer.recipientId)}</strong></div>
+      <div className="inline"><span>Yeni eşleştirilen tutar</span><strong>{money(total)}</strong></div>
+      <div className="inline"><span>Eşleşmemiş kısım</span><strong>{money(Math.max(0, transfer.amount - total))}</strong></div>
+    </div>
+    <p className="listing-note">Bu form yeni ödeme oluşturmaz. Transferin tutarı, tarihi ve tarafları değişmez; sadece hangi satışla eşleştiği güncellenir. Sadece bu transfer tarihinde ortak hesabına girmiş ve doğru yönde borcu olan satışlar listelenir.</p>
+    {invalid.length > 0 && <p className="form-error" role="alert">Artık geçerli olmayan {invalid.length} eski eşleşme mevcut. Kaydettiğinde bu eşleşmeler kaldırılır; transferin kendisi korunur.</p>}
+    {eligible.length ? eligible.map(row => {
+      const order = shop.orders.find(item => item.id === row.orderId);
+      return <label key={row.orderId}>{order?.reference || "#" + row.orderId} · {order?.platform} · {dateLabel(row.receiptDate)} · Eşleşebilecek {money(Math.abs(row.remaining))}
+        <input inputMode="decimal" value={allocations[row.orderId] ?? ""} placeholder="0,00"
+          maxLength={13} onChange={event => setAllocations(current => ({ ...current, [row.orderId]: event.target.value }))} />
+      </label>;
+    }) : <Empty>Bu tarihte bu yönde eşleştirilebilecek satış bulunamadı.</Empty>}
+    {over && <p className="form-error" role="alert">Geçerli tutarları gir. Satışın ve transferin tutarını aşma.</p>}
+    <div className="actions">
+      {existing.length > 0 && <button type="button" onClick={() => setAllocations({})}>Tüm eşleşmeleri kaldır</button>}
+      <button type="submit" disabled={busy || over}>{busy ? "Kaydediliyor…" : "Eşleşmeyi kaydet"}</button>
+    </div>
+  </form>;
+}
+
 function getTitle(editor: Editor) {
   switch (editor.type) {
     case "product": return editor.product ? "Ürünü düzenle" : "Ürün ekle";
@@ -1639,8 +1804,10 @@ function getTitle(editor: Editor) {
     case "order-share": return "Satışın ortaklık payını gir";
     case "partner-transfer": return "Ortaklar arası transferi kaydet";
     case "order-refund": return "Ürün iadesi kaydet";
+    case "order-return-shipping": return "Ek iade / iptal kargosu kaydet";
     case "minimum-profit": return "Asgari satış kârını düzenle";
     case "partner-transfer-delete": return "Transferi sil";
+    case "partner-transfer-allocate": return "Mevcut transferi satışlarla eşleştir";
     case "settings": return "Varsayılan paketlemeyi düzenle";
     case "order-status": return { packed: "Paketlemeyi tamamla", cancelled: "Siparişi iptal et", returned: "İade kaydet" }[editor.status];
   }
@@ -1673,6 +1840,8 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
     case "order-detail":
       return <OrderDetail order={editor.order} shop={shop} open={open} />;
     case "order-delete":
+      if (linkedTransfers(shop, editor.order.id).length) return <LinkedOrderNotice transfers={linkedTransfers(shop, editor.order.id)} open={open} />;
+      if (protectedSale(editor.order)) return <p className="listing-note">Tahsilat, iade veya kargo masrafı geçmişi bulunan satış silinemez. Satış detayında ilgili muhasebe kaydını incele.</p>;
       return <form className="form" onSubmit={event => save(event, "order-delete", () => ({ id: editor.order.id, revision: editor.order.revision }))}>
         <p>{editor.order.platform} · {editor.order.reference || "#" + editor.order.id} · {money(editor.order.gross)}</p>
         <p className="listing-note">Bu satış ve bağlı tahsilat kaydı silinecek. Satış nedeniyle stoktan çıkan ürünler ve bu siparişte kullanılan ambalaj malzemeleri geri eklenecek.</p>
@@ -1695,10 +1864,24 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         <ShareField users={shop.users} required />
         <SaveButton busy={busy} />
       </form>;
+    case "partner-transfer-allocate":
+      return <TransferAllocationForm transfer={editor.transfer} shop={shop} busy={busy} save={save} />;
     case "partner-transfer":
       return <TransferForm editor={editor} shop={shop} user={user} busy={busy} save={save} />;
     case "order-refund":
-      return <RefundForm order={editor.order} busy={busy} save={save} />;
+      return <RefundForm order={editor.order} users={shop.users} busy={busy} save={save} />;
+    case "order-return-shipping":
+      if (linkedTransfers(shop, editor.order.id).length) return <LinkedOrderNotice transfers={linkedTransfers(shop, editor.order.id)} open={open} />;
+      return <form className="form" onSubmit={event => save(event, "order-return-shipping", data => {
+        const charge = returnShippingPayload(data);
+        if (!charge.returnShippingAmount) throw new Error("Ek kargo tutarı sıfırdan büyük olmalı.");
+        return { id: editor.order.id, revision: editor.order.revision, date: field(data, "date"), ...charge };
+      })}>
+        <p>{editor.order.platform} · {editor.order.reference || "#" + editor.order.id}</p>
+        <ReturnShippingFields order={editor.order} users={shop.users} />
+        <DateField label="Ek kargonun ödendiği tarih" />
+        <SaveButton busy={busy}>Ek kargoyu kaydet</SaveButton>
+      </form>;
     case "minimum-profit":
       return <form className="form" onSubmit={event => save(event, "minimum-profit", data => ({ amount: requiredMoney(field(data, "amount")) }))}>
         <AmountField name="amount" label="Sipariş başına asgari kâr (₺)" value={moneyInput(shop.settings.minimumSaleProfit ?? 0)} />
@@ -1799,6 +1982,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         returns: editor.status === "returned" ? products.map(product => ({
           productId: product.productId, quantity: Number(field(data, "return-" + product.productId)),
         })).filter(product => product.quantity > 0) : undefined,
+        ...(editor.status !== "packed" ? returnShippingPayload(data) : {}),
       }))}>
         <p>{editor.order.platform} · {editor.order.reference || "#" + editor.order.id}</p>
         {editor.status === "cancelled" && <p className="listing-note">İşlemi onayladığında sipariş iptal edilir ve ürünler stoğa geri eklenir.</p>}
@@ -1810,6 +1994,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
           </label>)}
         </fieldset>}
         <DateField label={editor.status === "returned" ? "İade tarihi" : editor.status === "cancelled" ? "İptal tarihi" : "Paketleme tarihi"} />
+        {editor.status !== "packed" && <ReturnShippingFields order={editor.order} users={shop.users} />}
         <SaveButton busy={busy}>{editor.status === "cancelled" ? "İptali onayla" : "Kaydet"}</SaveButton>
       </form>;
     }
@@ -1851,7 +2036,7 @@ function visiblePage(page: PageName, shop: Shop, user: Member, open: (editor: Ed
   switch (page) {
     case "dashboard": return <Dashboard data={shop} open={open} />;
     case "products": return <Products products={shop.products} open={open} />;
-    case "orders": return <Orders orders={shop.orders} open={open} />;
+    case "orders": return <Orders data={shop} open={open} />;
     case "stock": return <StockPage data={shop} open={open} />;
     case "stock-value": return <StockValuePage data={shop} />;
     case "cash": return <CashPage data={shop} open={open} />;
@@ -1942,8 +2127,9 @@ export default function Home() {
       const body = build(new FormData(event.currentTarget));
       await api(action, body);
       setEditor(null);
-      const platform = action === "order" && body && typeof body === "object" && "platform" in body ? body.platform : null;
+      const platform = ["order", "order-personal", "order-by-seller", "order-by-seller-owner-profit"].includes(action) && body && typeof body === "object" && "platform" in body ? body.platform : null;
       setNotice(platform ? "Satış kaydedildi. " + (platform === "Dolap" ? "Gardrops" : "Dolap") + " ilanındaki ürün adedini kontrol et."
+        : action === "partner-transfer-allocate" ? "Mevcut transferin eşleşmesi güncellendi. Yeni ödeme oluşmadı."
         : action === "cash-delete" ? "Kasa kaydı silindi." : action === "order-delete" ? "Satış kaydı silindi." : "Kayıt güncellendi.");
       await refresh().catch(error => setLoadError(errorMessage(error)));
     } catch (error) {

@@ -1,28 +1,90 @@
 export const stockPlatforms = ["Dolap", "Gardrops"] as const;
 export type StockPlatform = typeof stockPlatforms[number];
 type Payment = { payerId: number; amount: number };
+type HistoricOrderLine = { productId: number; quantity: number; agreedPrice: number };
 export type StockValueData = {
   users: { id: number; name: string }[];
   products: { id: number; name: string; stock: number; dolapListPrice: number; gardropsListPrice: number }[];
-  purchases: { total: number; payerId: number | null; openingPayerId?: number | null; paymentDate: string | null; payments: Payment[]; lines: { productId: number; quantity: number; usedQuantity: number; unitCost: number; ownerId?: number | null; firstPartnerShare: number | null }[] }[];
-  orders: { platform: string; status: string; gross: number; receiptAmount: number | null; receiptDate: string | null; shipping: number; netAfterShipping?: number | null; shippingPayerId?: number | null; refunds?: unknown[] }[];
+  purchases: { total: number; payerId: number | null; openingPayerId?: number | null; paymentDate: string | null; payments: Payment[]; lines: { productId: number; quantity: number; usedQuantity: number; unitCost: number; ownerId?: number | null; ownershipKind?: "personal" | "shared" | "legacy"; firstPartnerShare: number | null }[] }[];
+  orders: { platform: string; status: string; gross: number; receiptAmount: number | null; receiptDate: string | null; shipping: number; netAfterShipping?: number | null; shippingPayerId?: number | null; refunds?: unknown[]; lines?: HistoricOrderLine[] }[];
   settings: { defaultPacking: number };
 };
-export type StockAssumptions = Record<StockPlatform, number | null> & { packing: number | null };
+export type StockAssumptions = Record<StockPlatform, number | null> & { packing: number | null; shipping?: Partial<Record<StockPlatform,number | null>> };
 export type StockBreakdown = { name: string; units: number; cost: number };
 type Row = StockBreakdown & { id: number; ownerNames: string[]; Dolap: number | null; Gardrops: number | null };
+type History = { count: number; units: number; gross: number; receipt: number; externalShipping: number; mixedCount: number; attributedCount:number };
+const blankHistory = (): History => ({ count: 0, units: 0, gross: 0, receipt: 0, externalShipping: 0, mixedCount: 0, attributedCount:0 });
 const safeInt = (v: number) => Number.isSafeInteger(v) && v >= 0;
-export function historicalStockRates(data: StockValueData) {
-  return Object.fromEntries(stockPlatforms.map(platform => {
-    const orders = data.orders.filter(o => o.platform === platform && o.status === "packed" && !!o.receiptDate && !(o.refunds?.length) && o.gross > 0 && o.receiptAmount != null && o.receiptAmount <= o.gross && o.receiptAmount >= 0);
-    let gross = 0, deductions = 0, count = 0;
-    for (const o of orders) {
-      const deduction = o.gross - o.receiptAmount! + (o.netAfterShipping == null || o.shippingPayerId != null ? o.shipping : 0);
-      if (deduction > o.gross || deduction < 0) continue;
-      gross += o.gross; deductions += deduction; count++;
+const pct = (v: number) => Math.round(v * 100) / 100;
+const ratio = (numerator: number, denominator: number) => denominator > 0 ? numerator / denominator * 100 : null;
+const avg = (total: number, units: number) => units > 0 ? Math.round(total / units) : null;
+const minProductOrders = 2;
+function allocateByGross(total: number, weights: number[]) {
+  const all = weights.reduce((a,b)=>a+b,0);
+  let used = 0, previous = 0;
+  return weights.map(weight => {
+    used += weight;
+    const next = Math.round(total * used / all);
+    const part = next-previous;
+    previous = next;
+    return part;
+  });
+}
+function summarize(h: History) {
+  return {
+    count: h.count, units: h.units, mixedCount: h.mixedCount,
+    averageGross: h.attributedCount===h.count ? avg(h.gross,h.units):null, averageReceipt: h.attributedCount===h.count ? avg(h.receipt,h.units):null,
+    averageShipping: h.attributedCount===h.count ? avg(h.externalShipping,h.units):null,
+    deductionRate: ratio(h.gross-h.receipt,h.gross),
+    shippingRate: ratio(h.externalShipping,h.gross),
+  };
+}
+export function stockReceiptHistory(data: StockValueData) {
+  const byPlatform = { Dolap: blankHistory(), Gardrops: blankHistory() };
+  const byProduct = new Map<number,Record<StockPlatform,History>>();
+  for (const o of data.orders) {
+    if (!(stockPlatforms as readonly string[]).includes(o.platform) || o.status !== "packed" || !o.receiptDate || o.refunds?.length
+      || !safeInt(o.gross) || o.gross === 0 || o.receiptAmount == null || !safeInt(o.receiptAmount) || o.receiptAmount > o.gross) continue;
+    const platform = o.platform as StockPlatform;
+    // Actual receipt is already net of platform deductions. Count shipping
+    // separately only when marked external, or when the legacy model stored
+    // receipt before shipping (netAfterShipping was absent).
+    const shipping = o.netAfterShipping == null || o.shippingPayerId != null ? o.shipping : 0;
+    if (!safeInt(shipping)) continue;
+    const platformHistory = byPlatform[platform];
+    platformHistory.count++; platformHistory.gross += o.gross;
+    platformHistory.receipt += o.receiptAmount; platformHistory.externalShipping += shipping;
+    const groups = new Map<number,{quantity:number; gross:number}>();
+    for (const line of o.lines ?? []) {
+      if (!safeInt(line.quantity) || line.quantity === 0 || !safeInt(line.agreedPrice)) continue;
+      const group = groups.get(line.productId) ?? { quantity:0,gross:0 };
+      group.quantity += line.quantity;
+      group.gross += line.quantity * line.agreedPrice;
+      groups.set(line.productId,group);
     }
-    return [platform, { count, rate: gross ? Math.round(deductions / gross * 10000) / 100 : null }];
-  })) as Record<StockPlatform, { count: number; rate: number | null }>;
+    const rows = [...groups].filter(([,group]) => group.gross>0);
+    const weights = rows.map(([,group])=>group.gross);
+    // Only attribute receipts when line totals reconcile to the actual order.
+    if (!rows.length || weights.reduce((a,b)=>a+b,0)!==o.gross) continue;
+    platformHistory.attributedCount++; platformHistory.units += rows.reduce((sum,[,group])=>sum+group.quantity,0);
+    if (rows.length>1) platformHistory.mixedCount++;
+    const allocatedReceipts = allocateByGross(o.receiptAmount,weights);
+    const allocatedShipping = allocateByGross(shipping,weights);
+    rows.forEach(([id,group],i)=>{
+      const histories = byProduct.get(id) ?? { Dolap:blankHistory(), Gardrops:blankHistory() };
+      const h = histories[platform];
+      h.count++; h.attributedCount++; h.units += group.quantity; h.gross += group.gross;
+      h.receipt += allocatedReceipts[i]; h.externalShipping += allocatedShipping[i];
+      if (rows.length>1) h.mixedCount++;
+      byProduct.set(id,histories);
+    });
+  }
+  return { platform: Object.fromEntries(stockPlatforms.map(p=>[p,summarize(byPlatform[p])])) as Record<StockPlatform,ReturnType<typeof summarize>>,
+    products: new Map([...byProduct].map(([id,history])=>[id,Object.fromEntries(stockPlatforms.map(p=>[p,summarize(history[p])])) as Record<StockPlatform,ReturnType<typeof summarize>>])) };
+}
+export function historicalStockRates(data: StockValueData) {
+  const history=stockReceiptHistory(data).platform;
+  return Object.fromEntries(stockPlatforms.map(p=>[p,{ count:history[p].count, rate:history[p].deductionRate==null ? null : pct(history[p].deductionRate!+(history[p].shippingRate??0)) }])) as Record<StockPlatform,{count:number;rate:number|null}>;
 }
 function paymentParts(p: StockValueData["purchases"][number]): [string, number][] {
   if (p.openingPayerId != null) return [[String(p.openingPayerId), p.total]];
@@ -38,19 +100,34 @@ function paymentParts(p: StockValueData["purchases"][number]): [string, number][
   if (paid < p.total) byPayer.set("unpaid", p.total-paid);
   return [...byPayer];
 }
+function chooseRate(override:number|null|undefined, product:number|null, platform:number|null, productCount:number) {
+  if (override != null) return Number.isFinite(override) && override>=0 && override<=100 ? { rate:override,source:"manual" as const } : {rate:null,source:"unknown" as const};
+  if (productCount>=minProductOrders && product!=null) return {rate:product,source:"product" as const};
+  if (platform!=null) return {rate:platform,source:"platform" as const};
+  return {rate:null,source:"unknown" as const};
+}
+type RateChoice = ReturnType<typeof chooseRate>;
+type ProductProjection = {
+  history: ReturnType<typeof summarize>; deduction: RateChoice; shipping: RateChoice;
+  price: number|null; unitReceipt: number|null; unitShipping:number|null; unitProfit:number|null;
+  gross: number|null; receipt: number|null; externalShipping:number|null; packing:number|null; net:number|null; profit:number|null;
+};
 export function calculateStockValue(data: StockValueData, assumptions: StockAssumptions) {
+  const history=stockReceiptHistory(data);
   const userName = (id: number) => data.users.find(u => u.id === id)?.name ?? "Kayıtlı kişi #" + id;
   const owners = new Map<string, StockBreakdown>();
   const payers = new Map<string, number>();
   const rows: Row[] = [];
   let units = 0, cost = 0, unmatched = 0;
   const lotByProduct = new Map<number, Row>();
+  const ownedLots: { ownerId:number; productId:number; units:number; cost:number }[]=[];
   for (const purchase of data.purchases) {
     for (const lot of purchase.lines) {
       const remaining = Math.max(0, lot.quantity - (lot.usedQuantity ?? 0));
       if (!remaining) continue;
       const lineCost = remaining * lot.unitCost;
-      const owner = lot.ownerId != null ? userName(lot.ownerId) : lot.firstPartnerShare === 50 ? "Ortak / eski %50 kaydı" : "Sahip belirtilmemiş";
+      if (lot.ownerId!=null) ownedLots.push({ownerId:lot.ownerId,productId:lot.productId,units:remaining,cost:lineCost});
+      const owner = lot.ownerId != null ? userName(lot.ownerId) : lot.ownershipKind === "shared" ? "Ortak (kâr payı " + (lot.firstPartnerShare == null ? "belirsiz" : "%" + lot.firstPartnerShare) + ")" : lot.firstPartnerShare != null ? "Eski kayıt · kâr payı %" + lot.firstPartnerShare + " · sahip belirsiz" : "Sahip belirtilmemiş";
       const existing = lotByProduct.get(lot.productId);
       const product = data.products.find(p => p.id === lot.productId);
       const row = existing ?? { id: lot.productId, name: product?.name ?? "Ürün #" + lot.productId, units: 0, cost: 0, ownerNames: [], Dolap: product?.dolapListPrice ?? null, Gardrops: product?.gardropsListPrice ?? null };
@@ -75,19 +152,47 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
   rows.push(...lotByProduct.values());
   for (const p of data.products) unmatched += Math.abs(p.stock - (lotByProduct.get(p.id)?.units ?? 0));
   rows.sort((a,b) => b.cost - a.cost);
-  const projections = Object.fromEntries(stockPlatforms.map(platform => {
-    let gross = 0, pricedCost = 0, pricedUnits = 0;
-    for (const row of rows) {
-      const price = row[platform];
-      if (price == null || !safeInt(price) || price === 0) continue;
-      gross += price * row.units; pricedCost += row.cost; pricedUnits += row.units;
-    }
-    const rate = assumptions[platform];
-    const deductions = rate == null || !Number.isFinite(rate) || rate < 0 || rate > 100 ? null : Math.round(gross * rate / 100);
-    const packing = assumptions.packing == null || !safeInt(assumptions.packing) ? null : assumptions.packing * pricedUnits;
-    const receipt = deductions == null ? null : gross-deductions;
-    const net = receipt == null || packing == null ? null : receipt-packing;
-    return [platform, { gross, pricedUnits, missingUnits: units-pricedUnits, pricedCost, deductions, packing, receipt, net, profit: net == null ? null : net-pricedCost }];
-  })) as Record<StockPlatform, { gross: number; pricedUnits: number; missingUnits: number; pricedCost: number; deductions: number | null; packing: number | null; receipt: number | null; net: number | null; profit: number | null }>;
-  return { units, cost, unmatched, rows, owners: [...owners.values()], payers: [...payers].map(([key, amount]) => ({ name: key === "unpaid" ? "Ödenmemiş" : key === "unknown" ? "Ödeyen belirsiz" : userName(Number(key)), amount })), recordedPaid: [...payers].filter(([key]) => key !== "unknown" && key !== "unpaid").reduce((sum,[,v]) => sum+v,0), projections };
+  const detailedRows=rows.map(row=>{
+    const platforms=Object.fromEntries(stockPlatforms.map(platform=>{
+      const observed=history.products.get(row.id)?.[platform]??summarize(blankHistory());
+      const deduction=chooseRate(assumptions[platform],observed.deductionRate,history.platform[platform].deductionRate,observed.count);
+      const shipping=chooseRate(assumptions.shipping?.[platform],observed.shippingRate,history.platform[platform].shippingRate,observed.count);
+      const price=row[platform]!=null && safeInt(row[platform]!) && row[platform]!>0 ? row[platform] : null;
+      const gross=price==null?null:price*row.units;
+      const unitReceipt=price==null||deduction.rate==null?null:Math.round(price*(100-deduction.rate)/100);
+      const unitShipping=price==null||shipping.rate==null?null:Math.round(price*shipping.rate/100);
+      const receipt=unitReceipt==null?null:unitReceipt*row.units;
+      const externalShipping=unitShipping==null?null:unitShipping*row.units;
+      const packing=assumptions.packing==null||!safeInt(assumptions.packing)||price==null?null:assumptions.packing*row.units;
+      const net=receipt==null||externalShipping==null||packing==null?null:receipt-externalShipping-packing;
+      const profit=net==null?null:net-row.cost;
+      return [platform,{history:observed,deduction,shipping,price,unitReceipt,unitShipping,unitProfit:profit==null?null:Math.round(profit/row.units),gross,receipt,externalShipping,packing,net,profit}];
+    })) as Record<StockPlatform,ProductProjection>;
+    return {...row,platforms};
+  });
+  const projections=Object.fromEntries(stockPlatforms.map(platform=>{
+    const priced=detailedRows.filter(r=>r.platforms[platform].gross!=null);
+    const estimatedUnits=priced.filter(r=>r.platforms[platform].profit!=null).reduce((a,r)=>a+r.units,0);
+    const sum=(key:"gross"|"receipt"|"externalShipping"|"packing"|"net"|"profit")=>priced.every(r=>r.platforms[platform][key]!=null)?priced.reduce((a,r)=>a+(r.platforms[platform][key]??0),0):null;
+    const gross=sum("gross")??0;
+    const pricedCost=priced.reduce((a,r)=>a+r.cost,0), pricedUnits=priced.reduce((a,r)=>a+r.units,0);
+    const receipt=sum("receipt");
+    return [platform,{gross,pricedCost,pricedUnits,estimatedUnits,missingUnits:units-pricedUnits,deductions:receipt==null?null:gross-receipt,receipt,externalShipping:sum("externalShipping"),packing:sum("packing"),net:sum("net"),profit:sum("profit")}];
+  })) as Record<StockPlatform,{gross:number; pricedCost:number; pricedUnits:number; estimatedUnits:number; missingUnits:number; deductions:number|null; receipt:number|null; externalShipping:number|null; packing:number|null; net:number|null; profit:number|null}>;
+  const ownerProjections=data.users.map(user=>{
+    const lots=ownedLots.filter(lot=>lot.ownerId===user.id);
+    const platformResults=Object.fromEntries(stockPlatforms.map(platform=>{
+      let net=0,profit=0,unknown=false,pricedUnits=0;
+      for (const lot of lots) {
+        const row=detailedRows.find(r=>r.id===lot.productId)!;
+        const projection=row.platforms[platform];
+        if (projection.unitReceipt==null||projection.unitShipping==null||assumptions.packing==null||!safeInt(assumptions.packing)) { unknown=true; continue; }
+        const amount=(projection.unitReceipt-projection.unitShipping-assumptions.packing)*lot.units;
+        net+=amount; profit+=amount-lot.cost; pricedUnits+=lot.units;
+      }
+      return [platform,{net:unknown?null:net,profit:unknown?null:profit,pricedUnits}];
+    })) as Record<StockPlatform,{net:number|null;profit:number|null;pricedUnits:number}>;
+    return {name:user.name,units:lots.reduce((a,l)=>a+l.units,0),cost:lots.reduce((a,l)=>a+l.cost,0),platforms:platformResults};
+  }).filter(owner=>owner.units>0);
+  return { units, cost, unmatched, ownerProjections, rows:detailedRows, owners: [...owners.values()], payers: [...payers].map(([key, amount]) => ({ name: key === "unpaid" ? "Ödenmemiş" : key === "unknown" ? "Ödeyen belirsiz" : userName(Number(key)), amount })), recordedPaid: [...payers].filter(([key]) => key !== "unknown" && key !== "unpaid").reduce((sum,[,v]) => sum+v,0), projections };
 }

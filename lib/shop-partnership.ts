@@ -10,9 +10,12 @@ type SaleLine = {
   firstPartnerShare: number | null;
 };
 
+export type ReturnShippingCost = { id: number; date: string; amount: number; payerId: number; firstPartnerShare: number };
+
 export type OrderRefund = { lineId: number; productId: number; date: string; quantity: number; restocked: number; amount: number };
 type Sale = {
   refunds?: OrderRefund[];
+  returnShippingCosts?: ReturnShippingCost[];
   id: number;
   date: string;
   status: string;
@@ -153,6 +156,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
   const missingShares = new Set<number>();
   const awaitingStockPayments = new Set<number>();
   let excludedReceipts = 0;
+  const unassignedReturnShipping = new Set<number>();
   // Positive amounts are owed to the first partner, negative amounts to the second.
   const balance = { stock: 0, profit: 0, adjustments: 0, transfers: 0 };
   const saleSettlements: SaleSettlement[] = [];
@@ -168,6 +172,40 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     const collected = order.receiptDate !== null && order.receiptDate <= through && order.receiptAmount !== null;
     const refunds = refundsByLine(order.refunds, through);
     const groups = productGroups(order.lines, refunds);
+    // New return/cancellation shipping is an independent, actual cash expense.
+    // Do not treat the original sale shipping as another return expense.
+    if ((order.status === "cancelled" || order.status === "returned") &&
+        order.shipping > 0 && order.shippingPayerId == null && order.date <= through) {
+      // The historical order has a shipping figure but no known actual payer.
+      // It may be a platform deduction; leave the old balance intact.
+      unassignedReturnShipping.add(order.id);
+    }
+    for (const expense of order.returnShippingCosts ?? []) {
+      if (expense.date > through) continue;
+      if (![first.id, second.id].includes(expense.payerId) ||
+          expense.firstPartnerShare == null) {
+        unassignedReturnShipping.add(order.id);
+        continue;
+      }
+      const firstCost = roundedRatio(expense.amount, expense.firstPartnerShare, 100);
+      balance.adjustments += (expense.payerId === first.id ? expense.amount : 0) - firstCost;
+      if (inPeriod(expense.date)) {
+        partners[0].realizedShare -= firstCost;
+        partners[1].realizedShare -= expense.amount - firstCost;
+        if (groups.length) {
+          const quantityWeights = groups.map(group => group.quantity);
+          const allocatedCosts = allocate(expense.amount, quantityWeights);
+          const firstCosts = allocate(firstCost, allocatedCosts);
+          groups.forEach((group, i) => {
+            const product = products.get(group.productId) ?? { productId: group.productId, name: group.productName, quantity: 0, gross: 0, profit: 0, lossCost: 0, firstProfit: 0, secondProfit: 0, unassigned: 0 };
+            product.profit -= allocatedCosts[i];
+            product.firstProfit -= firstCosts[i];
+            product.secondProfit -= allocatedCosts[i] - firstCosts[i];
+            products.set(group.productId, product);
+          });
+        }
+      }
+    }
     const directCosts = (order.shippingPayerId != null ? order.shipping : 0) + (order.packingPayerId != null ? order.packing : 0);
     const firstPaid = (order.shippingPayerId === first.id ? order.shipping : 0) + (order.packingPayerId === first.id ? order.packing : 0);
     if ((order.status === "returned" && !order.refunds?.length) || order.status === "cancelled") {
@@ -290,5 +328,5 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
   }
   const firstBalance = balance.stock + balance.profit + balance.adjustments + balance.transfers;
   return { partners, products: [...products.values()], firstBalance, balance, saleSettlements,
-    missingShares, awaitingStockPayments, awaitingLossPayments, excludedReceipts, unassignedExpenses };
+    missingShares, awaitingStockPayments, awaitingLossPayments, excludedReceipts, unassignedExpenses, unassignedReturnShipping };
 }

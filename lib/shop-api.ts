@@ -1,5 +1,7 @@
 import { createHash, pbkdf2, randomBytes, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { calculatePartnership } from "./shop-partnership.ts";
+import { prepareTransferAllocation, TransferAllocationError } from "./shop-transfer-integrity.ts";
 
 export type Rpc = <T>(group: "auth" | "write" | "read" | "cash_write" | "partnership_write" | "settings_write" | "stock_write" | "inventory_write" | "order_delete", data: Record<string, unknown>) => Promise<T>;
 type Environment = { rpc: Rpc; setupToken?: string; secureCookies: boolean };
@@ -95,6 +97,16 @@ function parsePhoto(value: string) {
 
 const partnerShare = (value: unknown) => integer(value, "Ortaklık payı", 0, 100);
 
+function returnShippingFields(input: Input) {
+  if (input.returnShippingAmount === undefined) return {};
+  const returnShippingAmount = money(input.returnShippingAmount, "Ek iade/iptal kargosu");
+  if (!returnShippingAmount) return { returnShippingAmount };
+  return {
+    returnShippingAmount,
+    returnShippingPayerId: id(input.returnShippingPayerId),
+    returnShippingShare: input.returnShippingShare == null ? undefined : partnerShare(input.returnShippingShare),
+  };
+}
 function expenseFields(input: Input) {
   return {
     category: strings(input.category, "Gider kategorisi", 80),
@@ -216,7 +228,7 @@ function mutation(action: string, input: Input) {
       if (input.sellable !== undefined && typeof input.sellable !== "boolean") fail("İade stok seçimi geçersiz.");
       const returns = input.returns === undefined ? undefined :
         uniqueProducts(list(input.returns, (line) => ({ productId: id(line.productId), quantity: quantity(line.quantity) }), 0));
-      return { id: id(input.id), status, date: date(input.date), sellable: input.sellable, returns };
+      return { id: id(input.id), status, date: date(input.date), sellable: input.sellable, returns, ...(status !== "packed" ? returnShippingFields(input) : {}) };
     }
     case "order-refund": {
       const lines = uniqueProducts(list(input.lines, line => {
@@ -224,7 +236,12 @@ function mutation(action: string, input: Input) {
         return { productId: id(line.productId), quantity: units,
           restocked: integer(line.restocked, "Stoğa dönen adet", 0, units), amount: money(line.amount, "İade tutarı") };
       }));
-      return { id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647), date: date(input.date), lines };
+      return { id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647), date: date(input.date), lines, ...returnShippingFields(input) };
+    }
+    case "order-return-shipping": {
+      const shipping = returnShippingFields(input);
+      if (!shipping.returnShippingAmount) fail("Ek kargo bedeli girin.");
+      return { id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647), date: date(input.date), ...shipping };
     }
     case "minimum-profit":
       return { amount: money(input.amount, "Asgari kâr") };
@@ -246,6 +263,13 @@ function mutation(action: string, input: Input) {
       if (allocations && (new Set(allocations.map(line => line.orderId)).size !== allocations.length ||
         allocations.reduce((sum, line) => sum + line.amount, 0) > amount)) fail("Tekrarlanan satış veya transferi aşan eşleştirme var.");
       return { senderId, recipientId, date: date(input.date), amount, allocations, note: strings(input.note, "Not", 500, false) };
+    }
+    case "partner-transfer-allocate": {
+      const normalize = (value: unknown) => list(value, line => ({orderId:id(line.orderId), amount:money(line.amount,"Satışa ayrılan tutar",1)}), 0);
+      const allocations = normalize(input.allocations);
+      const expectedAllocations = normalize(input.expectedAllocations);
+      if ([allocations,expectedAllocations].some(links=>new Set(links.map(l=>l.orderId)).size!==links.length)) fail("Tekrarlanan satış.");
+      return { id: id(input.id), allocations, expectedAllocations };
     }
     case "partner-transfer-delete":
       return { id: id(input.id) };
@@ -356,7 +380,7 @@ type ExportState = {
   users: User[];
   orders: Array<{ id: number; date: string; reference: string; platform: string; status: string; actorId: number;
     gross: number; discount: number; platformFee: number; shipping: number; packing: number; cost: number;
-    netAfterShipping?: number | null; shippingPayerId?: number | null;
+    netAfterShipping?: number | null; shippingPayerId?: number | null; returnShippingCosts?: { amount: number }[];
     expectedReceipt: number; profit: number; receiptDate: string | null; receiptAmount: number | null; recipientId: number | null;
     lines: Array<{ productName: string; quantity: number; listPrice: number; agreedPrice: number; unitCost: number; cost: number }> }>;
   cash?: Array<{ kind: string; date: string; amount: number; memberId: number; actorId: number; description: string }>;
@@ -394,7 +418,7 @@ async function exportCsv(url: URL, env: Environment) {
       ["Satış tarihi", "Platform", "Sipariş", "Durum", "Kaydeden", "Ürün", "Adet", "Birim liste fiyatı (TL)",
         "Birim satış fiyatı (TL)", "Satır maliyeti (TL)", "Sipariş brüt (TL)", "Sipariş indirim (TL)",
         "Kesinti (TL)", "Kargo (TL)", "Paketleme (TL)", "Toplam maliyet (TL)", "Beklenen ödeme (TL)", "Kâr (TL)",
-        "Tahsilat tarihi", "Gelen ödeme (TL)", "Alan", "Kargo ve kesinti sonrası net (TL)"],
+        "Tahsilat tarihi", "Gelen ödeme (TL)", "Alan", "Kargo ve kesinti sonrası net (TL)", "Ek iade/iptal kargosu (TL)"],
       ...state.orders.filter((order) => includes(order.date)).flatMap((order) =>
         order.lines.map((line, index) => [
           dateCsv(order.date), order.platform, order.reference || String(order.id), csvStatus[order.status], name(order.actorId),
@@ -402,7 +426,7 @@ async function exportCsv(url: URL, env: Environment) {
           ...(index === 0 ? [moneyCsv(order.gross), moneyCsv(order.discount),
             moneyCsv(order.netAfterShipping == null ? order.platformFee : null), moneyCsv(order.netAfterShipping == null || order.shippingPayerId != null ? order.shipping : null),
             moneyCsv(order.packing), moneyCsv(order.cost), moneyCsv(order.netAfterShipping == null || order.shippingPayerId != null ? order.expectedReceipt : null), moneyCsv(order.profit),
-            dateCsv(order.receiptDate), moneyCsv(order.receiptAmount), name(order.recipientId), moneyCsv(order.netAfterShipping ?? null)] : Array<Cell>(12).fill(null)),
+            dateCsv(order.receiptDate), moneyCsv(order.receiptAmount), name(order.recipientId), moneyCsv(order.netAfterShipping ?? null), moneyCsv((order.returnShippingCosts ?? []).reduce((sum, cost) => sum + cost.amount, 0))] : Array<Cell>(13).fill(null)),
         ]),
       ),
     ];
@@ -484,9 +508,14 @@ export async function handleShopRequest(request: Request, action: string, env: E
       }
     }
     if (method === "POST") {
-      const p_data = mutation(action, await body(request));
+      let p_data: Input = mutation(action, await body(request));
+      if (action === "partner-transfer-allocate" || (action === "partner-transfer" && Array.isArray(p_data.allocations) && p_data.allocations.length)) {
+        const state = await read<Parameters<typeof calculatePartnership>[0]>("state", {});
+        try { p_data = {...p_data,...prepareTransferAllocation(state,p_data as Parameters<typeof prepareTransferAllocation>[1])}; }
+        catch (error) { if (error instanceof TransferAllocationError) throw new ShopError(409,error.message); throw error; }
+      }
       const group = action === "cash-edit" || action === "cash-delete" ? "cash_write"
-        : action === "order-share" || action === "partner-transfer" || action === "partner-transfer-delete" ? "partnership_write"
+        : action === "order-share" || action === "partner-transfer" || action === "partner-transfer-delete" || action === "partner-transfer-allocate" ? "partnership_write"
         : action === "settings" ? "settings_write"
         : action === "purchase-edit" ? "stock_write"
         : ["purchase-payment", "purchase-payment-edit", "stock-loss", "stock-loss-delete", "packaging-material", "packaging-move"].includes(action) ? "inventory_write"

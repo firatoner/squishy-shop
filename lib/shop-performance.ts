@@ -1,4 +1,4 @@
-import { calculatePartnership, refundsByLine, type OrderRefund } from "./shop-partnership.ts";
+import { calculatePartnership, refundsByLine, type OrderRefund, type ReturnShippingCost } from "./shop-partnership.ts";
 
 type PerformanceData = Parameters<typeof calculatePartnership>[0] & {
   products: { id: number; name: string; stock: number }[];
@@ -49,6 +49,11 @@ export function performanceTrend(data: PerformanceData, from: string, through: s
     buckets[index].profit += (order.netAfterShipping ?? (gross - order.platformFee - order.shipping)) - order.packing - cost
       - returns.amount + returns.restockedCost;
   }
+  for (const order of data.orders) for (const expense of order.returnShippingCosts ?? []) {
+    if (expense.date < from || expense.date > through) continue;
+    const index = Math.floor((Date.parse(expense.date + "T00:00:00Z") - firstDay) / dayMs / bucketDays);
+    buckets[index].profit -= expense.amount;
+  }
   for (const loss of data.stockLosses ?? []) {
     if (loss.date < from || loss.date > through) continue;
     const index = Math.floor((Date.parse(loss.date + "T00:00:00Z") - firstDay) / dayMs / bucketDays);
@@ -59,7 +64,7 @@ export function performanceTrend(data: PerformanceData, from: string, through: s
 
 type PlatformOrder = {
   platform: string; date: string; status: string; gross: number; platformFee: number; shipping: number;
-  packing: number; cost: number; netAfterShipping?: number | null; refunds?: OrderRefund[];
+  packing: number; cost: number; netAfterShipping?: number | null; refunds?: OrderRefund[]; returnShippingCosts?: ReturnShippingCost[];
   lines: { lineId?: number; quantity: number; unitCost?: number }[];
 };
 
@@ -90,10 +95,15 @@ export function comparePlatforms(orders: PlatformOrder[], from: string, through:
       sum + (order.netAfterShipping == null ? order.platformFee + order.shipping : order.gross - order.netAfterShipping), 0);
     const packing = report.reduce((sum, order) => sum + order.packing, 0);
     const cost = metrics.reduce((sum, row) => sum + row.order.cost - row.restockedCost, 0);
-    const profit = gross - deductions - packing - cost;
+    // Return freight belongs to the date it was paid, even if the order was sold in an earlier period.
+    const returnShipping = orders.filter(order => order.platform === platform)
+      .flatMap(order => order.returnShippingCosts ?? [])
+      .filter(expense => expense.date >= from && expense.date <= through)
+      .reduce((sum, expense) => sum + expense.amount, 0);
+    const profit = gross - deductions - packing - cost - returnShipping;
     return {
       platform, orders: activeCount, quantity: metrics.reduce((sum, row) => sum + row.quantity, 0),
-      gross, deductions, packing, cost, profit,
+      gross, deductions, packing, cost, returnShipping, profit,
       averageBasket: activeCount ? Math.round(gross / activeCount) : null,
       margin: gross > 0 ? profit / gross * 100 : null,
       cancelled: period.filter(order => order.status === "cancelled").length,

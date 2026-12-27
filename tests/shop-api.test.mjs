@@ -82,6 +82,13 @@ test("protects state, mutations, and CSV with individual app sessions", async ()
   const orderStatus = { id: 5, status: "returned", date: "2026-11-15", returns: [{ productId: 2, quantity: 1 }] };
   assert.equal((await call("order-status", { cookie: secondCookie, body: orderStatus })).status, 200);
   assert.deepEqual(writes[1].returns, orderStatus.returns);
+  const freight = { id: 5, revision: 1, date: "2026-11-15", returnShippingAmount: 5099, returnShippingPayerId: 2, returnShippingShare: 50 };
+  assert.equal((await call("order-return-shipping", { cookie: secondCookie, body: { ...freight, returnShippingPayerId: null } })).status, 400);
+  assert.equal((await call("order-return-shipping", { cookie: secondCookie, body: { ...freight, returnShippingShare: 101 } })).status, 400);
+  assert.equal((await call("order-return-shipping", { cookie: secondCookie, body: freight })).status, 200);
+  assert.equal(writes.at(-1).returnShippingAmount, 5099);
+  assert.equal(writes.at(-1).returnShippingPayerId, 2);
+  assert.equal(writes.at(-1).returnShippingShare, 50);
   assert.equal((await call("purchase", { cookie: actualFirstCookie, body: { name: "Koli", date: "2026-11-15", total: 2,
     lines: [{ productId: 1, quantity: 1, unitCost: 1 }] } })).status, 400);
 
@@ -94,4 +101,28 @@ test("protects state, mutations, and CSV with individual app sessions", async ()
   assert.equal((await call("logout", { cookie: actualFirstCookie, body: {} })).status, 200);
   assert.equal((await call("state", { cookie: actualFirstCookie })).status, 401);
   assert.equal((await call("state", { cookie: secondCookie })).status, 200);
+});
+
+test("transfer matching validates actual receivables without changing the transfer", async () => {
+  const { prepareTransferAllocation } = await import("../lib/shop-transfer-integrity.ts");
+  const day="2026-12-01";
+  const sale={id:7,date:day,status:"packed",shipping:0,packing:1000,platformFee:0,
+    receiptDate:day,receiptAmount:20000,recipientId:2,
+    lines:[{productId:1,productName:"Test",purchaseId:1,lotId:1,lineId:1,quantity:1,agreedPrice:20000,unitCost:10000,firstPartnerShare:50}]};
+  const original={id:3,senderId:2,recipientId:1,date:day,amount:16000,note:"",allocations:[{amount:2000,orderId:7}]};
+  const another={id:4,senderId:2,recipientId:1,date:day,amount:3000,note:"",allocations:[{orderId:7,amount:3000}]};
+  const state={users:[{id:1},{id:2}],orders:[sale],purchases:[{id:1,payerId:1,paymentDate:day,total:10000}],cash:[],expenses:[],partnerTransfers:[original,another]};
+  const input={id:3,expectedAllocations:[{orderId:7,amount:2000}],allocations:[{orderId:7,amount:12000}]};
+  const proof=prepareTransferAllocation(state,input);
+  assert.deepEqual(proof.allocationLimits,[{orderId:7,total:15000,eligibleDate:day}]);
+  assert.deepEqual(original.allocations,[{amount:2000,orderId:7}]);
+  assert.throws(()=>prepareTransferAllocation(state,{...input,allocations:[{orderId:7,amount:12001}]}));
+  assert.throws(()=>prepareTransferAllocation(state,{...input,expectedAllocations:[]}));
+  assert.deepEqual(prepareTransferAllocation(state,{...input,allocations:[]}).allocationLimits,[]);
+  assert.throws(()=>prepareTransferAllocation(state,{senderId:1,recipientId:2,date:day,amount:2000,allocations:[{orderId:7,amount:2000}]}));
+  assert.throws(()=>prepareTransferAllocation(state,{senderId:2,recipientId:1,date:"2026-11-30",amount:2000,allocations:[{orderId:7,amount:2000}]}));
+  const refunded={...state,orders:[{...sale,refunds:[{lineId:1,productId:1,date:"2026-12-02",quantity:1,restocked:0,amount:6000}]}]};
+  assert.throws(()=>prepareTransferAllocation(refunded,input));
+  const latePaid={...state,purchases:[{id:1,payerId:1,paymentDate:"2026-12-02",total:10000}]};
+  assert.throws(()=>prepareTransferAllocation(latePaid,input));
 });

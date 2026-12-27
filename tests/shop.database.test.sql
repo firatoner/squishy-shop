@@ -83,7 +83,7 @@ begin
   end;
   assert (public.shop_read('state','{}')->'products'->0->>'stock')::integer = 1;
 
-  second_order := (public.shop_write(actor,'order',order_payload || '{"platform":"Gardrops","reference":"QA-2"}')->>'id')::integer;
+  second_order := (public.shop_write(actor,'order',order_payload || '{"platform":"Gardrops","reference":"QA-2","date":"2026-09-16"}')->>'id')::integer;
   select value into result from jsonb_array_elements(public.shop_read('state','{}')->'orders') where (value->>'id')::integer = second_order;
   assert (result->'lines'->0->>'listPrice')::integer = 70000;
   assert (result->>'discount')::integer = 15000;
@@ -99,7 +99,7 @@ begin
   end;
   assert (public.shop_read('state','{}')->'products'->0->>'stock')::integer = 1;
 
-  receipt_order := (public.shop_write(actor,'order',order_payload || '{"reference":"QA-receipt"}')->>'id')::integer;
+  receipt_order := (public.shop_write(actor,'order',order_payload || '{"reference":"QA-receipt","date":"2026-09-16"}')->>'id')::integer;
   stock_payload := jsonb_build_object('id',receipt_order,'date','2026-09-16');
   perform public.shop_write(actor,'order-status',stock_payload || '{"status":"packed"}');
   assert jsonb_array_length(public.shop_read('state','{}')->'cash') = 0;
@@ -258,15 +258,22 @@ begin
     assert error_status='409';
   end;
   movement := (public.shop_partnership_write(actor,'partner-transfer',jsonb_build_object('senderId',actor,'recipientId',partner,
-    'date','2026-11-05','amount',2000,'allocations',jsonb_build_array(jsonb_build_object('orderId',sale,'amount',1250))))->>'id')::integer;
+    'date','2026-11-05','amount',2000,'allocationSnapshot',public.shop_read('state','{}'),'allocationLimits',jsonb_build_array(jsonb_build_object('orderId',sale,'total',-4000,'eligibleDate','2026-11-03')),'allocations',jsonb_build_array(jsonb_build_object('orderId',sale,'amount',1250))))->>'id')::integer;
   assert (public.shop_read('state','{}')->'partnerTransfers') @> jsonb_build_array(jsonb_build_object('id',movement,
     'allocations',jsonb_build_array(jsonb_build_object('orderId',sale,'amount',1250))));
   perform public.shop_write(actor,'minimum-profit','{"amount":1500}');
   assert (public.shop_read('state','{}')->'settings'->>'minimumSaleProfit')::integer=1500;
-  perform public.shop_order_delete(actor,'order-delete',jsonb_build_object('id',sale,'revision',revision+1));
-  assert (select remaining from squishy_shop.lots where purchase_id=purchase)=2;
-  assert not exists(select 1 from squishy_shop.transfer_orders where transfer_id=movement);
+  begin
+    perform public.shop_order_delete(actor,'order-delete',jsonb_build_object('id',sale,'revision',revision+1));
+    raise exception 'Settled and refunded sale was deleted';
+  exception when sqlstate 'P0001' then
+    get stacked diagnostics error_status = pg_exception_detail;
+    assert error_status='409';
+  end;
+  assert (select remaining from squishy_shop.lots where purchase_id=purchase)=1;
+  assert exists(select 1 from squishy_shop.transfer_orders where transfer_id=movement);
   assert exists(select 1 from squishy_shop.partner_transfers where id=movement);
+  assert exists(select 1 from squishy_shop.order_refunds r join squishy_shop.order_lines l on l.id=r.order_line_id where l.order_id=sale);
 end;
 $refund_and_transfer$;
 
