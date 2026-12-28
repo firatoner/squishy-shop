@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Boxes, Wallet, Coins } from "lucide-react";
+import { estimateSellerPackagingDefaults } from "@/lib/shop-packaging";
 import { calculateStockValue, stockReceiptHistory, stockPlatforms, type StockValueData } from "@/lib/shop-stock-value";
 const moneyFormatter = new Intl.NumberFormat("tr-TR", { style: "currency", currency: "TRY" });
 const money = (n: number | null) => n == null ? "—" : moneyFormatter.format(n / 100);
@@ -20,13 +21,22 @@ export function StockValuePage({ data }: { data: StockValueData }) {
   const [gardrops, setGardrops] = useState("");
   const [dolapShipping,setDolapShipping]=useState("");
   const [gardropsShipping,setGardropsShipping]=useState("");
-  const [packing, setPacking] = useState((data.settings.defaultPacking / 100).toFixed(2));
+  const [packing, setPacking] = useState("");
   const [productId,setProductId]=useState<number|null>(null);
-  const packingValue = decimal(packing, 1000000);
+  const manualPacking=packing.trim()!=="";
+  const members=[...data.users].sort((a,b)=>a.id-b.id);
+  const materials=data.packagingMaterials??[];
+  const purchases=data.packagingPurchases??[];
+  const fallback=data.settings.defaultPacking;
+  const ownerRecipes=estimateSellerPackagingDefaults(materials,purchases,members,fallback);
+  const packingValue=decimal(packing,1000000);
+  const packingOverride=packingValue==null?null:Math.round(packingValue*100);
+  const packingByOwner=manualPacking?undefined:Object.fromEntries(ownerRecipes.map(recipe=>[recipe.id,recipe.cost]));
+  const packingCommon=manualPacking?undefined:(ownerRecipes[1]?.cost??fallback);
   const stock = calculateStockValue(data, {
     Dolap:override(dolap), Gardrops:override(gardrops),
     shipping:{Dolap:override(dolapShipping),Gardrops:override(gardropsShipping)},
-    packing: packingValue == null ? null : Math.round(packingValue * 100)
+    packing: manualPacking?packingOverride:fallback, packingByOwner, packingCommon
   });
   const selected=stock.rows.find(row=>row.id===productId)??stock.rows[0];
   return <>
@@ -97,7 +107,7 @@ export function StockValuePage({ data }: { data: StockValueData }) {
         <tr><td>Tahminde kullanılan kesinti oranı</td>{stockPlatforms.map(p=><td key={p}>{percent(selected.platforms[p].deduction.rate)}<br/><small className="subtle">{sourceLabel(selected.platforms[p].deduction.source)}</small></td>)}</tr>
         <tr><td>Tahmini hesaba yatan / adet</td>{stockPlatforms.map(p=><td key={p}><strong>{money(selected.platforms[p].unitReceipt)}</strong></td>)}</tr>
         <tr><td>Haricen ödenen kargo / adet</td>{stockPlatforms.map(p=><td key={p}>{money(selected.platforms[p].unitShipping)}<br/><small className="subtle">{sourceLabel(selected.platforms[p].shipping.source)}</small></td>)}</tr>
-        <tr><td>Paketleme / adet</td>{stockPlatforms.map(p=><td key={p}>{money(packingValue==null?null:Math.round(packingValue*100))}</td>)}</tr>
+        <tr><td>Ortalama paketleme / adet</td>{stockPlatforms.map(p=><td key={p}>{money(selected.platforms[p].packing==null?null:Math.round(selected.platforms[p].packing!/selected.units))}</td>)}</tr>
         <tr><td>Tahmini net kâr / adet</td>{stockPlatforms.map(p=><td key={p}><strong>{money(selected.platforms[p].unitProfit)}</strong></td>)}</tr>
         <tr><td>Kalan stoktan tahmini tahsilat</td>{stockPlatforms.map(p=><td key={p}>{money(selected.platforms[p].receipt)}</td>)}</tr>
         <tr><td>Kalan stoktan gider sonrası net tutar</td>{stockPlatforms.map(p=><td key={p}><strong>{money(selected.platforms[p].net)}</strong></td>)}</tr>
@@ -108,6 +118,13 @@ export function StockValuePage({ data }: { data: StockValueData }) {
     <div className="panel stack">
       <h2>Mağaza genelinde satış tahmini</h2>
       <p className="subtle">Aynı stok iki farklı platformda satılmış gibi hesaplanır; sonuçlar toplanmaz. Her ürünün kendi geçmiş oranı kullanılır. Tahsilat zaten platform kesintisi sonrasıdır; yalnız ayrı ödenen kargo ve paketleme tekrar düşülür. Varsayımlar: liste fiyatından satış, tek ürünlü sipariş, yeni iade/indirim/vergi ve diğer genel giderler hariç.</p>
+      <div className="stack">
+        {manualPacking?<p className="subtle">Paketleme: elle girilen tek tutar tüm ürünlere uygulanıyor ({money(packingOverride)} / adet).</p>:<>
+          <p className="subtle">Paketleme: kişisel malda sahibinin tarifesi; ortak ve sahibi belirsiz malda ikinci ortağın (tam paket) tarifesi varsayılır.</p>
+          <div className="form-row">{ownerRecipes.map(recipe=><div key={recipe.id} className="metric"><span>{recipe.name} · paketleme / adet</span><strong className="metric-value">{money(recipe.cost)}</strong><small className="subtle">{recipe.unitCost==null?"Fiyatlı parti veya tarifede eksik veri; ayarlardaki manuel varsayılan kullanılıyor.":"Mevcut fiyatlı partilerden FIFO maliyet tahmini."}</small></div>)}</div>
+          <p className="subtle">Bir sonraki paket için hesaplanan maliyet, bütün stok satılırken aynı kalacak varsayılmıştır; gelecekteki ambalaj alış fiyatı ve stok yeterliliği değişebilir.</p>
+        </>}
+      </div>
       <details>
         <summary>Tahmin varsayımlarını düzenle</summary>
         <div className="form-row">
@@ -116,9 +133,9 @@ export function StockValuePage({ data }: { data: StockValueData }) {
           <label>Dolap haricen ödenen kargo (%)<input inputMode="decimal" value={dolapShipping} onChange={e=>setDolapShipping(e.target.value)} placeholder="Otomatik"/><small className="subtle">Genel: {percent(history.Dolap.shippingRate)}</small></label>
           <label>Gardrops haricen ödenen kargo (%)<input inputMode="decimal" value={gardropsShipping} onChange={e=>setGardropsShipping(e.target.value)} placeholder="Otomatik"/><small className="subtle">Genel: {percent(history.Gardrops.shippingRate)}</small></label>
         </div>
-        <label>Ürün başına paketleme (₺)<input inputMode="decimal" value={packing} onChange={e=>setPacking(e.target.value)}/></label>
+        <label>Ürün başına tek paketleme bedeli (₺)<input inputMode="decimal" value={packing} onChange={e=>setPacking(e.target.value)} placeholder="Otomatik · satıcı tarifesi"/></label>
         <p className="subtle">Boş değer otomatik tahmindir. Yüzdeyi elle girersen o platformdaki bütün ürünlerde o değeri kullanırız. Geçersiz veya eksik veride tahmin gösterilmez. Bu ayarlar yalnız bu hesaplamaya aittir.</p>
-        <button type="button" onClick={()=>{setDolap("");setGardrops("");setDolapShipping("");setGardropsShipping("");setPacking((data.settings.defaultPacking/100).toFixed(2));}}>Otomatik varsayımlara dön</button>
+        <button type="button" onClick={()=>{setDolap("");setGardrops("");setDolapShipping("");setGardropsShipping("");setPacking("");}}>Otomatik varsayımlara dön</button>
       </details>
       <div className="table-wrap"><table><thead><tr><th>Tahmin kalemi</th>{stockPlatforms.map(p => <th key={p}>{p}</th>)}</tr></thead><tbody>
         <tr><td>Liste fiyatıyla brüt</td>{stockPlatforms.map(p => <td key={p}><strong>{money(stock.projections[p].gross)}</strong></td>)}</tr>

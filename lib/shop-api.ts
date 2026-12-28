@@ -190,6 +190,9 @@ function mutation(action: string, input: Input) {
         revision: input.id === undefined ? undefined : integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647),
         name: strings(input.name, "Malzeme adı", 120), lowThreshold: integer(input.lowThreshold, "Düşük stok eşiği", 0, 100_000),
         perOrder: integer(input.perOrder, "Sipariş başına kullanım", 0, 100_000) };
+    case "packaging-purchase":
+      return { materialId: id(input.materialId), quantity: quantity(input.quantity), totalCost: money(input.totalCost, "Alım maliyeti", 1),
+        payerId: id(input.payerId), date: date(input.date), note: strings(input.note, "Not", 500, false) };
     case "packaging-move":
       if (input.direction !== "in" && input.direction !== "out") fail("Stok giriş veya çıkışını seçin.");
       return { id: id(input.id), direction: input.direction, quantity: quantity(input.quantity), date: date(input.date), note: strings(input.note, "Not", 500, false) };
@@ -212,11 +215,15 @@ function mutation(action: string, input: Input) {
       if (netAfterShipping !== undefined && netAfterShipping > gross) fail("Net tutar satış toplamını aşamaz.");
       const shipping = netAfterShipping === undefined || input.shippingPayerId != null ? money(input.shipping, "Kargo") : 0;
       if (netAfterShipping !== undefined && netAfterShipping + shipping > gross) fail("Net tutar ve cepten ödenen kargo satış toplamını aşamaz.");
-      const packing = money(input.packing, "Paketleme");
+      const packagingSelection = input.packagingSelection === undefined ? undefined : list(input.packagingSelection, item => ({
+        materialId: id(item.materialId), quantity: quantity(item.quantity),
+      }), 0);
+      if (packagingSelection && new Set(packagingSelection.map(item => item.materialId)).size !== packagingSelection.length) fail("Her paketleme malzemesini bir kez seçin.");
+      const packing = money(input.packing ?? (packagingSelection !== undefined ? 0 : undefined), "Paketleme");
       const payer = (value: unknown, amount: number) => !amount ? null : value == null ? value : id(value);
       return { platform, date: date(input.date), sellerId: action === "order-by-seller" || action === "order-by-seller-owner-profit" ? id(input.sellerId) : undefined,
         shippingPayerId: payer(input.shippingPayerId, shipping),
-        packingPayerId: payer(input.packingPayerId, packing), reference: strings(input.reference, "Sipariş numarası", 120, false), lines, saleTotal, netAfterShipping,
+        packagingSelection, packingPayerId: packagingSelection !== undefined ? null : payer(input.packingPayerId, packing), reference: strings(input.reference, "Sipariş numarası", 120, false), lines, saleTotal, netAfterShipping,
         id: action === "order-edit" ? id(input.id) : undefined,
         revision: action === "order-edit" ? integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647) : undefined,
         platformFee: netAfterShipping === undefined ? money(input.platformFee, "Platform kesintisi") : 0,
@@ -518,7 +525,7 @@ export async function handleShopRequest(request: Request, action: string, env: E
         : action === "order-share" || action === "partner-transfer" || action === "partner-transfer-delete" || action === "partner-transfer-allocate" ? "partnership_write"
         : action === "settings" ? "settings_write"
         : action === "purchase-edit" ? "stock_write"
-        : ["purchase-payment", "purchase-payment-edit", "stock-loss", "stock-loss-delete", "packaging-material", "packaging-move"].includes(action) ? "inventory_write"
+        : ["purchase-payment", "purchase-payment-edit", "stock-loss", "stock-loss-delete", "packaging-material", "packaging-move", "packaging-purchase"].includes(action) ? "inventory_write"
         : action === "order-delete" ? "order_delete"
         : "write";
       return json(await env.rpc(group, { p_action: action, p_actor: session.user.id, p_data }));

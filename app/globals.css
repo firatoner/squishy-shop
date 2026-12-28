@@ -196,3 +196,11 @@ button:disabled { cursor: not-allowed; }
 .catalog-item dl div { display: flex; justify-content: space-between; gap: .75rem; }
 .catalog-item dd { margin: 0; font-weight: 700; }
 .undo-action { margin-bottom: 1rem; }
+
+.packaging-recipe-row { display: grid; grid-template-columns: minmax(125px, 1fr) minmax(75px, 100px) minmax(130px, 1.2fr); align-items: center; gap: 9px; padding: 10px 0; border-top: 1px solid var(--line); }
+.packaging-recipe-row input[type=checkbox] { width: auto; accent-color: #a83a64; }
+.packaging-recipe-row .pill { grid-column: 2 / -1; justify-self: start; }
+@media (max-width: 600px) {
+  .packaging-recipe-row { grid-template-columns: minmax(0,1fr) minmax(70px,90px); }
+  .packaging-recipe-row > .subtle, .packaging-recipe-row > .pill { grid-column: 1 / -1; }
+}

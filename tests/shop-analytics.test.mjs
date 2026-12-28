@@ -93,3 +93,32 @@ test("budget list respects quantity tiers and keeps prioritized purchases within
   assert.deepEqual(plan.rows.map(row => [row.id, row.selected.quantity, row.selected.total]), [[1, 10, 800], [2, 1, 50]]);
   assert.equal(plan.remaining, 25);
 });
+
+test("period summaries deduct packaging usage and return freight once on the correct dates", () => {
+  const saleDay="2026-12-29", packDay="2027-01-03", freightDay="2027-01-04";
+  const closed={...order,id:20,date:saleDay,status:"cancelled",packing:800,receiptDate:null,receiptAmount:null,
+    packagingSelection:[{materialId:9,quantity:1}],packagingPackedDate:packDay,
+    packagingAllocations:[{materialId:9,lotId:1,quantity:1,cost:800,payerId:2,date:packDay}],
+    returnShippingCosts:[{id:1,date:freightDay,amount:300,payerId:2,firstPartnerShare:100}]};
+  const unconsumed={...closed,id:21,packagingPackedDate:null,packagingAllocations:[],returnShippingCosts:[]};
+  const active={...order,id:22,date:packDay,shipping:0,platformFee:0,packing:800,receiptDate:packDay,receiptAmount:10000,
+    packagingSelection:[{materialId:9,quantity:1}],packagingPackedDate:packDay,
+    packagingAllocations:[{materialId:9,lotId:1,quantity:1,cost:800,payerId:2,date:packDay}]};
+  const data={orders:[closed,unconsumed,active],cash:[{kind:"packaging-purchase",date:saleDay,amount:-8000},{kind:"receipt",date:packDay,amount:10000}],stockLosses:[]};
+  const december=periodSummary(data,"2026-12-01","2026-12-31");
+  assert.equal(december.profit,0); assert.equal(december.packingCost,0); assert.equal(december.collected,0);
+  const january=periodSummary(data,"2027-01-01","2027-01-31");
+  assert.equal(january.packingCost,1600); assert.equal(january.returnShippingCost,300);
+  assert.equal(january.profit,6900); assert.equal(january.collected,10000);
+  const activeEarlier={...active,date:saleDay};
+  const cross={...data,orders:[closed,unconsumed,activeEarlier]};
+  const crossDec=periodSummary(cross,"2026-12-01","2026-12-31"),crossJan=periodSummary(cross,"2027-01-01","2027-01-31");
+  assert.equal(crossDec.profit,8800);
+  assert.equal(crossJan.profit,-1900);
+  assert.equal(crossDec.profit+crossJan.profit,6900);
+  const total=periodSummary(data,"2026-12-01","2027-01-31");
+  assert.equal(total.profit,december.profit+january.profit);
+  const pendingReceipt={...active,status:"pending",packagingPackedDate:null,packagingAllocations:[]};
+  const recovery=purchaseRecovery({purchases,orders:[pendingReceipt],stockLosses:[]});
+  assert.equal(recovery.reduce((sum,row)=>sum+row.collectedNet,0),0);
+});

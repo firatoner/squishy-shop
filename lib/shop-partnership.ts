@@ -12,8 +12,20 @@ type SaleLine = {
 
 export type ReturnShippingCost = { id: number; date: string; amount: number; payerId: number; firstPartnerShare: number };
 
+export type PackagingAllocation = { materialId: number; lotId: number; quantity: number; cost: number; payerId: number; date: string };
+export type PackagingPlan = { packagingSelection?: { materialId: number; quantity: number }[]; packagingAllocations?: PackagingAllocation[]; packagingPackedDate?: string | null };
+export function consumedPackaging(order: PackagingPlan, through: string) {
+  return order.packagingSelection !== undefined && order.packagingPackedDate != null && order.packagingPackedDate <= through
+    ? (order.packagingAllocations ?? []).filter(entry => entry.date <= through) : [];
+}
+export function reportPacking(order: PackagingPlan & { packing: number }, through: string) {
+  if (order.packagingSelection === undefined) return order.packing;
+  if (order.packagingPackedDate != null) return consumedPackaging(order, through).reduce((total, entry) => total + entry.cost, 0);
+  // An unpacked order can show its planned estimate, but it is never a realized expense or settlement.
+  return order.packing;
+}
 export type OrderRefund = { lineId: number; productId: number; date: string; quantity: number; restocked: number; amount: number };
-type Sale = {
+type Sale = PackagingPlan & {
   refunds?: OrderRefund[];
   returnShippingCosts?: ReturnShippingCost[];
   id: number;
@@ -146,6 +158,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
       id: member.id,
       receipts: movements.reduce((sum, entry) => sum + Math.max(0, entry.amount), 0),
       stockPaid: movements.filter(entry => entry.kind === "purchase").reduce((sum, entry) => sum - entry.amount, 0),
+      packagingPaid: movements.filter(entry => entry.kind === "packaging-purchase").reduce((sum, entry) => sum - entry.amount, 0),
       expensesPaid: movements.filter(entry => entry.kind === "expense" || entry.kind === "sale-cost").reduce((sum, entry) => sum - entry.amount, 0),
       realizedShare: 0,
     };
@@ -155,6 +168,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
   const products = new Map<number, { productId: number; name: string; quantity: number; gross: number; profit: number; lossCost: number; firstProfit: number; secondProfit: number; unassigned: number }>();
   const missingShares = new Set<number>();
   const awaitingStockPayments = new Set<number>();
+  const awaitingPackaging = new Set<number>();
   let excludedReceipts = 0;
   const unassignedReturnShipping = new Set<number>();
   // Positive amounts are owed to the first partner, negative amounts to the second.
@@ -206,19 +220,45 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
         }
       }
     }
-    const directCosts = (order.shippingPayerId != null ? order.shipping : 0) + (order.packingPayerId != null ? order.packing : 0);
-    const firstPaid = (order.shippingPayerId === first.id ? order.shipping : 0) + (order.packingPayerId === first.id ? order.packing : 0);
+    const trackedPacking = order.packagingSelection !== undefined;
+    const consumed = consumedPackaging(order, through);
+    const actualPacking = consumed.reduce((total, entry) => total + entry.cost, 0);
+    const firstPackaging = consumed.filter(entry => entry.payerId === first.id).reduce((total, entry) => total + entry.cost, 0);
+    const otherDirectCosts = (order.shippingPayerId != null ? order.shipping : 0) + (!trackedPacking && order.packingPayerId != null ? order.packing : 0);
+    const firstOtherPaid = (order.shippingPayerId === first.id ? order.shipping : 0) + (!trackedPacking && order.packingPayerId === first.id ? order.packing : 0);
+    const directCosts = otherDirectCosts + actualPacking;
+    const firstPaid = firstOtherPaid + firstPackaging;
     if ((order.status === "returned" && !order.refunds?.length) || order.status === "cancelled") {
       if (collected) excludedReceipts += order.receiptAmount!;
-      if (directCosts && order.date <= through && groups.length && groups.every(group => group.share !== null)) {
-        const costs = allocate(directCosts, groups.map(group => group.quantity));
-        const firstCost = costs.reduce((sum, amount, i) => sum + roundedRatio(amount, groups[i].share!, 100), 0);
-        balance.adjustments += firstPaid - firstCost;
-        if (inPeriod(order.date)) {
-          partners[0].realizedShare -= firstCost;
-          partners[1].realizedShare -= directCosts - firstCost;
+      if (groups.length && groups.every(group => group.share !== null)) {
+        const weights = groups.map(group => group.quantity);
+        // Legacy direct costs remain on the original order reporting date.
+        if (otherDirectCosts && order.date <= through) {
+          const costs = allocate(otherDirectCosts, weights);
+          const firstCost = costs.reduce((sum, amount, i) => sum + roundedRatio(amount, groups[i].share!, 100), 0);
+          balance.adjustments += firstOtherPaid - firstCost;
+          if (inPeriod(order.date)) {
+            partners[0].realizedShare -= firstCost;
+            partners[1].realizedShare -= otherDirectCosts - firstCost;
+          }
         }
-      }
+        // Physically used packaging remains consumed even if a sale closes.
+        if (actualPacking && order.packagingPackedDate) {
+          const costs = allocate(actualPacking, weights);
+          const shares = costs.map((amount, i) => roundedRatio(amount, groups[i].share!, 100));
+          const firstCost = shares.reduce((sum, amount) => sum + amount, 0);
+          balance.adjustments += firstPackaging - firstCost;
+          if (inPeriod(order.packagingPackedDate)) {
+            partners[0].realizedShare -= firstCost;
+            partners[1].realizedShare -= actualPacking - firstCost;
+            groups.forEach((group, i) => {
+              const product = products.get(group.productId) ?? { productId: group.productId, name: group.productName, quantity: 0, gross: 0, profit: 0, lossCost: 0, firstProfit: 0, secondProfit: 0, unassigned: 0 };
+              product.profit -= costs[i]; product.firstProfit -= shares[i]; product.secondProfit -= costs[i] - shares[i];
+              products.set(group.productId, product);
+            });
+          }
+        }
+      } else if (actualPacking) missingShares.add(order.id);
       continue;
     }
     if (!groups.length) continue;
@@ -227,27 +267,38 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
     const missing = groups.some(group => group.share === null);
     if (missing && (inPeriod(order.date) || collected)) missingShares.add(order.id);
 
-    if (inPeriod(order.date)) {
+    const saleInPeriod = inPeriod(order.date);
+    const consumedInPeriod = trackedPacking && actualPacking > 0 && order.packagingPackedDate != null && inPeriod(order.packagingPackedDate);
+    if (saleInPeriod || consumedInPeriod) {
       const deductions = order.netAfterShipping == null ? order.platformFee + order.shipping
         : groups.reduce((sum, group) => sum + group.gross, 0) - order.netAfterShipping;
-      const fees = allocate(deductions + order.packing, weights);
+      const fees = allocate(deductions + (trackedPacking ? 0 : order.packing), weights);
+      const counters = actualPacking ? allocate(actualPacking, weights) : weights.map(() => 0);
       groups.forEach((group, i) => {
         const product = products.get(group.productId) ?? { productId: group.productId, name: group.productName, quantity: 0, gross: 0, profit: 0, lossCost: 0, firstProfit: 0, secondProfit: 0, unassigned: 0 };
-        const profit = group.gross - group.refund - fees[i] - group.cost;
-        product.quantity += group.quantity - group.returned;
-        product.gross += group.gross - group.refund;
-        product.profit += profit;
+        const baseProfit = group.gross - group.refund - fees[i] - group.cost;
+        const reportedProfit = (saleInPeriod ? baseProfit : 0) - (consumedInPeriod ? counters[i] : 0);
+        if (saleInPeriod) {
+          product.quantity += group.quantity - group.returned;
+          product.gross += group.gross - group.refund;
+        }
+        product.profit += reportedProfit;
         if (group.share === null) product.unassigned += 1;
         else {
-          const firstProfit = roundedRatio(profit, group.share, 100);
+          const baseFirst = roundedRatio(baseProfit, group.share, 100);
+          const packDelta = roundedRatio(baseProfit - counters[i], group.share, 100) - baseFirst;
+          const firstProfit = (saleInPeriod ? baseFirst : 0) + (consumedInPeriod ? packDelta : 0);
           product.firstProfit += firstProfit;
-          product.secondProfit += profit - firstProfit;
+          product.secondProfit += reportedProfit - firstProfit;
         }
         products.set(group.productId, product);
       });
     }
-
     if (!collected || missing) continue;
+    if (trackedPacking && (!order.packagingPackedDate || order.packagingPackedDate > through || order.packagingAllocations === undefined || order.packagingAllocations.some(entry => entry.date > through))) {
+      awaitingPackaging.add(order.id);
+      continue;
+    }
     const costs = new Map<number, number>();
     for (const line of order.lines) {
       const cost = line.unitCost * (line.quantity - (refunds.get(line.lineId ?? 0)?.restocked ?? 0));
@@ -258,7 +309,7 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
       awaitingStockPayments.add(order.id);
       continue;
     }
-    const eligibleDate = stockPayments.latest > order.receiptDate! ? stockPayments.latest : order.receiptDate!;
+    const eligibleDate = [stockPayments.latest, order.receiptDate!, order.packagingPackedDate ?? "", ...consumed.map(entry => entry.date)].sort().at(-1)!;
     const receipts = allocate(order.receiptAmount! - directCosts, weights);
     const firstCollected = order.recipientId === first.id;
     const stock = (stockPayments.paid.get(first.id) ?? 0) - (firstCollected ? [...costs.values()].reduce((sum, cost) => sum + cost, 0) : 0);
@@ -328,5 +379,5 @@ export function calculatePartnership(data: PartnershipData, from: string, throug
   }
   const firstBalance = balance.stock + balance.profit + balance.adjustments + balance.transfers;
   return { partners, products: [...products.values()], firstBalance, balance, saleSettlements,
-    missingShares, awaitingStockPayments, awaitingLossPayments, excludedReceipts, unassignedExpenses, unassignedReturnShipping };
+    missingShares, awaitingStockPayments, awaitingPackaging, awaitingLossPayments, excludedReceipts, unassignedExpenses, unassignedReturnShipping };
 }

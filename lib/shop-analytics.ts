@@ -1,4 +1,4 @@
-import { allocate, refundsByLine, type PurchasePayment, type StockLoss } from "./shop-partnership.ts";
+import { allocate, refundsByLine, reportPacking, type PurchasePayment, type StockLoss } from "./shop-partnership.ts";
 import { comparePlatforms, reportable } from "./shop-performance.ts";
 
 type AnalysisOrder = Omit<Parameters<typeof comparePlatforms>[0][number], "lines"> & {
@@ -77,8 +77,9 @@ export function purchaseRecovery(data: Pick<AnalysisData, "purchases" | "orders"
     const refunds = refundsByLine(order.refunds);
     const weights = order.lines.map(line => line.quantity * line.agreedPrice);
     const hasGross = weights.some(weight => weight > 0);
-    const net = order.receiptAmount === null || order.receiptDate === null ? 0
-      : order.receiptAmount - (order.netAfterShipping == null || order.shippingPayerId != null ? order.shipping : 0) - order.packing;
+    const awaitingPacking = order.packagingSelection !== undefined && order.packagingPackedDate == null;
+    const net = order.receiptAmount === null || order.receiptDate === null || awaitingPacking ? 0
+      : order.receiptAmount - (order.netAfterShipping == null || order.shippingPayerId != null ? order.shipping : 0) - reportPacking(order, "9999-12-31");
     const portions = allocate(net, hasGross ? weights : order.lines.map(line => line.quantity));
     order.lines.forEach((line, index) => {
       const purchase = rows.get(line.purchaseId);
@@ -111,6 +112,8 @@ export function previousPeriod(from: string, through: string) {
 }
 
 export function periodSummary(data: Pick<AnalysisData, "orders" | "cash" | "stockLosses">, from: string, through: string) {
+  // One source for packing usage (including closed tracked orders) and extra return freight.
+  // Both are already deducted in platform profit, and bulk packaging cash is a capital purchase.
   const platforms = comparePlatforms(data.orders, from, through);
   const orders = platforms.reduce((sum, platform) => sum + platform.orders, 0);
   const gross = platforms.reduce((sum, platform) => sum + platform.gross, 0);
@@ -122,6 +125,8 @@ export function periodSummary(data: Pick<AnalysisData, "orders" | "cash" | "stoc
   return {
     orders, quantity: platforms.reduce((sum, platform) => sum + platform.quantity, 0), gross,
     profit: platforms.reduce((sum, platform) => sum + platform.profit, 0) - lossCost,
+    packingCost: platforms.reduce((sum, platform) => sum + platform.packing, 0),
+    returnShippingCost: platforms.reduce((sum, platform) => sum + platform.returnShipping, 0),
     averageBasket: orders ? Math.round(gross / orders) : 0,
     returnRate: totalOrders ? returns / totalOrders * 100 : 0, returns, cancelled, lossCost,
     collected: data.cash.filter(movement => (movement.kind === "receipt" || movement.kind === "refund") && inPeriod(movement.date, from, through)).reduce((sum, movement) => sum + movement.amount, 0),

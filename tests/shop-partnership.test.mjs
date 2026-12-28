@@ -277,3 +277,52 @@ test("quote refuses future stock and repeated lines exceeding one lot, and keeps
   assert.deepEqual(result.stock, [0, 0]);
   assert.equal(result.unknownStock, 2000);
 });
+
+test("priced packaging is capital when purchased and deducted once with payer reimbursement when consumed", () => {
+  const packedDate="2026-11-20";
+  const order={id:80,date,status:"packed",platform:"Dolap",gross:20000,platformFee:0,shipping:0,packing:800,
+    receiptDate:date,receiptAmount:20000,recipientId:1,packingPayerId:null,netAfterShipping:20000,
+    packagingSelection:[{materialId:9,quantity:1}],packagingPackedDate:packedDate,
+    packagingAllocations:[{materialId:9,lotId:20,quantity:1,cost:800,payerId:2,date:packedDate}],
+    lines:[{productId:1,productName:"Peach",purchaseId:1,quantity:1,agreedPrice:20000,unitCost:10000,firstPartnerShare:100}],cost:10000};
+  const data={users:[{id:1},{id:2}],orders:[order],purchases:[{id:1,paymentDate:date,payerId:1,total:10000}],expenses:[],
+    cash:[{kind:"packaging-purchase",date,amount:-8000,memberId:2},{kind:"receipt",date,amount:20000,memberId:1}],partnerTransfers:[]};
+  const result=calculatePartnership(data,from,through);
+  assert.equal(result.partners[1].packagingPaid,8000);
+  assert.equal(result.partners[1].expensesPaid,0);
+  assert.equal(result.partners[0].realizedShare,9200);
+  assert.equal(result.products[0].profit,9200);
+  assert.equal(result.saleSettlements[0].date,packedDate);
+  assert.equal(result.saleSettlements[0].adjustments,-800);
+  assert.equal(result.firstBalance,-800);
+  assert.equal(comparePlatforms([order],from,through)[0].profit,9200);
+  assert.equal(performanceTrend(data,from,through).reduce((sum,b)=>sum+b.profit,0),9200);
+  const earlyProduct=calculatePartnership(data,from,date);
+  const lateProduct=calculatePartnership(data,"2026-11-19",through);
+  assert.equal(earlyProduct.products[0].profit,10000);
+  assert.equal(lateProduct.products[0].profit,-800);
+  assert.equal(earlyProduct.products[0].profit+lateProduct.products[0].profit,result.products[0].profit);
+  assert.equal(performanceTrend(data,from,date).reduce((sum,b)=>sum+b.profit,0),10000);
+  assert.equal(performanceTrend(data,"2026-11-19",through).reduce((sum,b)=>sum+b.profit,0),-800);
+  const pending={...order,status:"pending",packing:800,packagingAllocations:[],packagingPackedDate:null};
+  const scheduled=calculatePartnership({...data,orders:[pending]},from,through);
+  assert.equal(scheduled.firstBalance,0);
+  assert.equal(scheduled.saleSettlements.length,0);
+  assert.equal(scheduled.awaitingPackaging.has(order.id),true);
+  const historical=calculatePartnership(data,from,date);
+  assert.equal(historical.firstBalance,0);
+  assert.equal(historical.awaitingPackaging.has(order.id),true);
+  const cancelled={...order,status:"cancelled",receiptDate:null,receiptAmount:null,recipientId:null,
+    lines:order.lines.map(l=>({...l,firstPartnerShare:50}))};
+  const closed=calculatePartnership({...data,orders:[cancelled]},from,through);
+  assert.equal(closed.firstBalance,-400);
+  assert.equal(closed.partners[0].realizedShare,-400);
+  assert.equal(closed.partners[1].realizedShare,-400);
+  assert.equal(closed.products[0].profit,-800);
+  assert.equal(comparePlatforms([cancelled],from,through)[0].profit,-800);
+  assert.equal(performanceTrend({...data,orders:[cancelled]},from,through).reduce((sum,b)=>sum+b.profit,0),-800);
+  const prepackCancelled={...cancelled,packagingPackedDate:null,packagingAllocations:[]};
+  assert.equal(calculatePartnership({...data,orders:[prepackCancelled]},from,through).firstBalance,0);
+  const emptyPacked={...order,packagingSelection:[],packagingAllocations:[],packing:0};
+  assert.equal(calculatePartnership({...data,orders:[emptyPacked]},from,through).saleSettlements[0].total,0);
+});

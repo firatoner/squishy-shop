@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Activity, Archive, BarChart3, Boxes, Coins, CalendarDays, Check, Download, Heart, House, LogOut, Plus, Receipt, Settings, ShoppingBag, Sparkles, Users, Wallet, X } from "lucide-react";
 import { estimateQuote } from "@/lib/shop-quote";
+import { estimatePackagingRecipe, packagingDefaults, packagingMaterialKind } from "@/lib/shop-packaging";
 import { StockValuePage } from "./stock-value";
 import { allocate, calculatePartnership, outstandingSalePayments, type OrderRefund, type ReturnShippingCost, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
 import { calculatePerformance, comparePlatforms, restockSuggestions, performanceTrend } from "@/lib/shop-performance";
@@ -34,12 +35,15 @@ type Order = {
   recipientId: number | null; returnSellable?: boolean | null; returnLines?: { productId: number; quantity: number }[];
   refunds?: OrderRefund[];
   returnShippingCosts?: ReturnShippingCost[];
+  packagingSelection?: PackagingSelection[];
+  packagingAllocations?: PackagingAllocation[];
+  packagingPackedDate?: string | null;
   lines: { lineId?: number; productId: number; productName: string; purchaseId: number; lotId: number; quantity: number; listPrice: number; agreedPrice: number;
     unitCost: number; cost?: number; firstPartnerShare: number | null }[];
 };
 type Expense = { id: number; category: string; amount: number; date: string; payerId: number; actorId: number; note: string | null; firstPartnerShare: number | null };
 type Stock = { id: number; productId: number; productName: string; date: string; kind: string; quantity: number; unitCost: number; actorId: number; reference: string };
-type CashKind = "purchase" | "receipt" | "expense" | "sale-cost" | "refund";
+type CashKind = "purchase" | "receipt" | "expense" | "sale-cost" | "refund" | "packaging-purchase";
 type CashEntry = { kind: CashKind; id: number; date: string; amount: number; description: string };
 type Cash = CashEntry & { memberId: number; actorId: number };
 type Audit = { id: number; action: string; entityId: number; actorId: number; createdAt: string; businessDate: string | null; status: OrderStatus | null };
@@ -48,15 +52,19 @@ type Shop = {
   partnerTransfers: PartnerTransfer[];
   catalogKey?: string | null;
   wholesalePrices?: WholesalePrice[];
-  settings: { defaultPacking: number; minimumSaleProfit?: number };
+  settings: { defaultPacking: number; minimumSaleProfit?: number; dynamicPacking?: number | null };
   stockLosses: StockLoss[];
   packagingMaterials: PackagingMaterial[];
+  packagingPurchases?: PackagingPurchase[];
   packagingMovements: { id: number; materialId: number; date: string; quantity: number; orderId: number | null; note: string }[];
   productHistory: { id: number; productId: number; kind: "price" | "cost"; source: "baseline" | "recorded"; date: string; recordedAt: string;
     dolapPrice: number | null; gardropsPrice: number | null; unitCost: number | null; quantity: number | null; purchaseId: number | null }[];
   summary: { month: string; gross: number; collected: number; profit: number; cashBalance: number };
 };
 type PackagingMaterial = { id: number; name: string; quantity: number; lowThreshold: number; perOrder: number; revision: number };
+type PackagingSelection = { materialId: number; quantity: number };
+type PackagingPurchase = { id: number; materialId: number; date: string; quantity: number; remaining: number; totalCost: number; remainingCost: number; payerId: number; note?: string | null };
+type PackagingAllocation = { materialId: number; lotId: number; quantity: number; cost: number; payerId: number; date: string };
 type PageName = "dashboard" | "products" | "orders" | "stock" | "stock-value" | "cash" | "partners" | "performance" | "analytics" | "platforms" | "restock" | "packaging" | "reports" | "settings" | "suppliers" | "missing";
 type Editor =
   | { type: "product"; product?: Product }
@@ -84,6 +92,7 @@ type Editor =
   | { type: "stock-loss-delete"; loss: StockLoss }
   | { type: "packaging-material"; material?: PackagingMaterial }
   | { type: "packaging-move"; material: PackagingMaterial }
+  | { type: "packaging-purchase"; material?: PackagingMaterial }
   | { type: "order-status"; order: Order; status: "packed" | "cancelled" | "returned" };
 
 const sections = [
@@ -100,7 +109,7 @@ const sections = [
   { id: "restock", label: "Stok Yenileme", Icon: Boxes },
   { id: "suppliers", label: "Tedarikçiler", Icon: Archive },
   { id: "missing", label: "Eksik Kayıtlar", Icon: Receipt },
-  { id: "packaging", label: "Ambalaj Stoku", Icon: Archive },
+  { id: "packaging", label: "Ambar Stoğu", Icon: Archive },
   { id: "reports", label: "Raporlar", Icon: Download },
   { id: "settings", label: "Ayarlar", Icon: Settings },
 ] as const;
@@ -115,7 +124,7 @@ const undoLabels: Record<string, string> = {
   order: "Yeni satış", purchase: "Yeni stok girişi", expense: "Yeni gider", receipt: "Yeni tahsilat",
   "purchase-payment": "Stok ödemesi", "stock-loss": "Hasar veya kayıp kaydı", "partner-transfer": "Ortaklar arası transfer",
 };
-const cashLabels: Record<CashKind, string> = { purchase: "Stok ödemesi", receipt: "Tahsilat", expense: "Gider", "sale-cost": "Satış masrafı", refund: "Satış iadesi" };
+const cashLabels: Record<CashKind, string> = { purchase: "Stok ödemesi", receipt: "Tahsilat", expense: "Gider", "sale-cost": "Satış masrafı", refund: "Satış iadesi", "packaging-purchase": "Ambar alış ödemesi" };
 const defaultPacking = (shop: Shop) => shop.settings?.defaultPacking ?? 1000;
 const turkishMoney = new Intl.NumberFormat("tr-TR", { style: "currency", currency: "TRY" });
 function money(value: number) { return turkishMoney.format(value / 100); }
@@ -236,7 +245,7 @@ function Dashboard({ data, open }: { data: Shop; open: (editor: Editor) => void 
   const monthStart = data.summary.month + "-01";
   const nextMonth = new Date(monthStart + "T00:00:00Z");
   nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
-  const revised = data.orders.some(order => order.refunds?.length) ? periodSummary(data, monthStart, shiftDays(nextMonth.toISOString().slice(0, 10), -1)) : null;
+  const revised = data.orders.some(order => order.refunds?.length || order.returnShippingCosts?.length || order.packagingSelection !== undefined) ? periodSummary(data, monthStart, shiftDays(nextMonth.toISOString().slice(0, 10), -1)) : null;
   const metrics = [
     { label: revised ? "İade sonrası satış" : "Brüt satış", value: revised?.gross ?? data.summary.gross, Icon: ShoppingBag },
     { label: "Tahsil edilen", value: revised?.collected ?? data.summary.collected, Icon: Wallet },
@@ -377,7 +386,7 @@ function CashPage({ data, open }: { data: Shop; open: (editor: Editor) => void }
           const purchase = data.purchases.find(purchase => item.kind === "purchase" && purchase.id === item.id);
           const sale = (item.kind === "sale-cost" || item.kind === "refund") ? data.orders.find(order => order.id === item.id) : undefined;
           const receiptWithRefund = item.kind === "receipt" ? data.orders.find(order => order.id === item.id && (order.refunds?.some(refund => refund.amount > 0) || linkedTransfers(data, order.id).length > 0)) : undefined;
-          const rowActions = sale || receiptWithRefund ? <button onClick={() => { const order = sale ?? receiptWithRefund; if (order) open({ type: "order-detail", order }); }}>Satışı aç</button> : item.kind === "expense"
+          const rowActions = item.kind === "packaging-purchase" ? <span className="subtle">Ambar Stoğu · Alım geçmişi</span> : sale || receiptWithRefund ? <button onClick={() => { const order = sale ?? receiptWithRefund; if (order) open({ type: "order-detail", order }); }}>Satışı aç</button> : item.kind === "expense"
             ? expense && expenseActions(expense)
             : purchase ? actions({ ...item, amount: -purchase.total }, { type: "purchase-payment", purchase })
             : actions(item, { type: "cash-payment-edit", payment: item });
@@ -485,6 +494,7 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
             <button onClick={() => open({ type: "partner-transfer", senderId: sender.id, amount: Math.abs(figures.firstBalance) })}>Ödemeyi kaydet</button>
           </div>}
           {figures.awaitingStockPayments.size > 0 && <p className="subtle">{figures.awaitingStockPayments.size} tahsilat stok ödemesi girilince bölüşüme dahil olur.</p>}
+          {figures.awaitingPackaging.size > 0 && <p className="listing-note">{figures.awaitingPackaging.size} tahsilatlı satış, gerçek ambalaj maliyeti paketleme sırasında kaydedilince ortak hesabına dahil olacak.</p>}
           {figures.awaitingLossPayments > 0 && <p className="subtle">{figures.awaitingLossPayments} hasar/kayıp kaydı stok ödemesi tamamlanınca ortak bakiyesine yansır.</p>}
           {figures.excludedReceipts > 0 && <p className="subtle">İptal ve iadelere ait {money(figures.excludedReceipts)} tahsilat bölüşüm dışında.</p>}
           {figures.unassignedReturnShipping.size > 0 && <div className="stack">
@@ -571,6 +581,7 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
                 : order.status === "returned" && !order.refunds?.length ? "Tam iade"
                 : !order.receiptDate || order.receiptDate > through ? "Tahsilat bekliyor"
                 : figures.missingShares.has(order.id) ? "Ortaklık payı eksik"
+                : figures.awaitingPackaging.has(order.id) ? "Paketleme maliyeti kesinleşmedi"
                 : figures.awaitingStockPayments.has(order.id) ? "Stok ödemesi eksik" : null;
               return reason ? [[dateLabel(order.date), orderProducts(order).map(product => product.quantity + " × " + product.name).join(", "), reason,
                 <button key={order.id} onClick={() => open({ type: "order-detail", order })}>Satışı aç</button>]] : [];
@@ -580,9 +591,9 @@ function PartnersPage({ data, user, open }: { data: Shop; user: Member; open: (e
         </Panel>
         <WeeklyPartnerSummary data={data} />
         <Panel title="Dönem özeti">
-          <Table headers={["Ortak", "Aldığı tahsilat", "Ödediği stok", "Ödediği gider", "Bölüşülen net kâr payı"]}
+          <Table headers={["Ortak", "Aldığı tahsilat", "Ödediği stok", "Ödediği ambar alımı", "Ödediği gider", "Bölüşülen net kâr payı"]}
             rows={figures.partners.map((partner, index) => [names[index], money(partner.receipts), money(partner.stockPaid),
-              money(partner.expensesPaid), money(partner.realizedShare)])} />
+              money(partner.packagingPaid), money(partner.expensesPaid), money(partner.realizedShare)])} />
         </Panel>
         <Panel title="Dönemin ürün kârları">
           <p className="subtle">Satış tutarından platform kesintisi, siparişin kargo ve paketleme giderleri, stok maliyeti ve hasar/kayıp maliyeti düşülür.</p>
@@ -951,20 +962,46 @@ function ProductHistory({ product, data }: { product: Product; data: Shop }) {
 function PackagingPage({ data, open }: { data: Shop; open: (editor: Editor) => void }) {
   const materials = data.packagingMaterials ?? [];
   const movements = data.packagingMovements ?? [];
+  const purchases = data.packagingPurchases ?? [];
+  const remainingCapital = purchases.reduce((sum, batch) => sum + batch.remainingCost, 0);
+  const unpriced = materials.reduce((sum, material) => sum + Math.max(0, material.quantity - purchases.filter(batch => batch.materialId === material.id).reduce((count, batch) => count + batch.remaining, 0)), 0);
   return <>
-    <SectionHeader title="Ambalaj Stoku" description="Kutu, sticker, kart ve diğer paketleme malzemelerini takip et.">
-      <AddButton primary onClick={() => open({ type: "packaging-material" })}>Malzeme Ekle</AddButton>
+    <SectionHeader title="Ambar Stoğu" description="Kutu, kartvizit ve sticker gibi malzemelerin adedini, alış maliyetini ve ödeyen kişiyi takip et.">
+      <div className="actions">
+        {!!materials.length && <AddButton primary onClick={() => open({ type: "packaging-purchase" })}>Ambalaj Alımı Ekle</AddButton>}
+        <AddButton onClick={() => open({ type: "packaging-material" })}>Malzeme Ekle</AddButton>
+      </div>
     </SectionHeader>
+    <div className="metrics">
+      <div className="metric"><Boxes className="icon"/><span>Mevcut ambalaj adedi</span><strong className="metric-value">{materials.reduce((sum, material) => sum + material.quantity, 0)}</strong></div>
+      <div className="metric"><Wallet className="icon"/><span>Maliyeti kayıtlı kalan değer</span><strong className="metric-value">{money(remainingCapital)}</strong></div>
+      <div className="metric"><Coins className="icon"/><span>Maliyeti belirsiz eski adet</span><strong className="metric-value">{unpriced}</strong></div>
+    </div>
     <div className="stack">
       <Panel title="Malzemeler">
-        <p className="subtle">Sipariş Paketlendi olunca tanımladığın kullanım adedi otomatik düşülür. Malzeme alımının parasal giderini Kasa ve Giderler ekranına kaydedebilirsin.</p>
-        {materials.length ? <Table headers={["Malzeme", "Eldeki adet", "Sipariş başına", "Stok durumu", "İşlemler"]}
-          rows={materials.map(material => [material.name, material.quantity, material.perOrder,
-            <span key={"status" + material.id} className={"pill " + (material.quantity <= material.lowThreshold ? "warning" : "ok")}>{material.quantity <= material.lowThreshold ? "Azaldı" : "Yeterli"}</span>,
-            <div className="actions" key={material.id}>
-              <button onClick={() => open({ type: "packaging-move", material })}>Stok giriş / çıkış</button>
-              <button onClick={() => open({ type: "packaging-material", material })}>Düzenle</button>
-            </div>])} /> : <Empty>İlk ambalaj malzemesini ekleyerek başla.</Empty>}
+        <p className="subtle">Ücretli alımları bu ekranda kaydet: satın alındığında kasa çıkar; maliyet ise malzeme gerçekten paketlemede kullanıldığında satış kârından düşer. Kasa ve Giderler alanına ayrıca yazma.</p>
+        {materials.length ? <Table headers={["Malzeme", "Fiziksel adet", "Maliyeti belli adet", "Kalan maliyet değeri", "Siparişe önerilen adet", "Stok durumu", "İşlemler"]}
+          rows={materials.map(material => {
+            const batches = purchases.filter(batch => batch.materialId === material.id);
+            const priced = batches.reduce((sum, batch) => sum + batch.remaining, 0);
+            return [material.name, material.quantity, priced + (material.quantity > priced ? " · " + (material.quantity - priced) + " belirsiz" : ""),
+              priced ? money(batches.reduce((sum, batch) => sum + batch.remainingCost, 0)) : "—",
+              material.perOrder,
+              <span key={"status" + material.id} className={"pill " + (material.quantity <= material.lowThreshold ? "warning" : "ok")}>{material.quantity <= material.lowThreshold ? "Azaldı" : "Yeterli"}</span>,
+              <div className="actions" key={material.id}>
+                <button onClick={() => open({ type: "packaging-purchase", material })}>Alım kaydet</button>
+                <button onClick={() => open({ type: "packaging-move", material })}>Maliyetsiz adet düzelt</button>
+                <button onClick={() => open({ type: "packaging-material", material })}>Düzenle</button>
+              </div>];
+          })} /> : <Empty>İlk ambalaj malzemesini ekle (ör. Kutu, Kartvizit veya Sticker).</Empty>}
+      </Panel>
+      <Panel title="Ambalaj alım geçmişi">
+        {purchases.length ? <Table headers={["Tarih", "Malzeme", "Alınan", "Birim maliyet (yaklaşık)", "Alış toplamı", "Ödeyen", "Kalan adet", "Kalan maliyet", "Not"]} rows={purchases.map(batch => [
+          dateLabel(batch.date), materials.find(material => material.id === batch.materialId)?.name ?? "#" + batch.materialId,
+          batch.quantity, money(batch.totalCost / batch.quantity), money(batch.totalCost), getMember(data.users, batch.payerId),
+          batch.remaining, money(batch.remainingCost), batch.note || "—",
+        ])} /> : <Empty>Henüz maliyeti ve ödeyeni kayıtlı ambalaj alımı yok.</Empty>}
+        {unpriced > 0 && <p className="listing-note">Maliyeti ve ödeyeni bilinmeyen eski stoklar fiziksel adette görünür fakat gerçek paketleme maliyeti hesabına otomatik eklenmez.</p>}
       </Panel>
       <Panel title="Malzeme hareketleri">
         {movements.length ? <Table headers={["Tarih", "Malzeme", "Adet", "Sipariş", "Not"]}
@@ -979,8 +1016,15 @@ function SettingsPage({ shop, open }: { shop: Shop; open: (editor: Editor) => vo
   const amount = defaultPacking(shop);
   return <>
     <SectionHeader title="Ayarlar" description="Yeni satışlarda kullanılacak ortak varsayılanları yönet." />
-    <Panel title="Sipariş başına paketleme" meta={<strong>{money(amount)}</strong>}>
-      <p>Kutu, ambalaj, sticker ve kart için ortalama toplam tutar. Her satışta değiştirebilirsin.</p>
+    <Panel title="Paketleme maliyeti varsayımları" meta={<strong>{money(amount)} · yedek tahmin</strong>}>
+      <p>Yeni satışta seçilen malzemelerin tahmini maliyeti, Ambar Stoğu alım partilerinden hesaplanır. Paketlenince gerçek maliyet sabitlenir.</p>
+      <div className="form-totals">{shop.users.map(member => {
+        const recipe = packagingDefaults(shop.packagingMaterials, member.id, shop.users);
+        const estimate = estimatePackagingRecipe(shop.packagingMaterials, shop.packagingPurchases ?? [], recipe);
+        const expected = member.id === Math.min(...shop.users.map(user => user.id)) ? 1 : 3;
+        return <div key={member.id} className="inline"><span>{member.name} · Bugünkü önerilen ambalaj</span><strong>{recipe.length < expected || estimate.totalCost == null ? "Maliyet verisi yetersiz" : money(estimate.totalCost)}</strong></div>;
+      })}</div>
+      <p className="subtle">Aşağıdaki eski manuel değer, maliyet yeterli değilse geçici tahmin olarak gösterilir. Gerçek paketleme gideri veya kasaya ek ödeme değildir.</p>
       <div className="actions"><button onClick={() => open({ type: "settings", defaultPacking: amount })}>Düzenle</button></div>
     </Panel>
     <Panel title="Satışta asgari kâr" meta={<strong>{money(shop.settings.minimumSaleProfit ?? 0)}</strong>}>
@@ -1256,6 +1300,18 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const [packing, setPacking] = useState(() => moneyInput(orderToEdit?.packing ?? defaultPacking(shop)));
   const [paid, setPaid] = useState(false);
   const [sellerId, setSellerId] = useState(orderToEdit?.sellerId ?? user.id);
+  const materials = shop.packagingMaterials ?? [];
+  const packagingPurchases = shop.packagingPurchases ?? [];
+  const [convertLegacyPackaging, setConvertLegacyPackaging] = useState(false);
+  const legacyPending = !purchase && orderToEdit?.status === "pending" && orderToEdit.packagingSelection === undefined;
+  const trackedPackaging = !purchase && (!orderToEdit || orderToEdit.packagingSelection !== undefined || (legacyPending && convertLegacyPackaging));
+  const editablePackaging = trackedPackaging && (!orderToEdit || orderToEdit.status === "pending");
+  const [packagingDraft, setPackagingDraft] = useState<Record<number, string>>(() =>
+    Object.fromEntries((orderToEdit?.packagingSelection ?? (orderToEdit && orderToEdit.sellerId == null && orderToEdit.personalSellerId == null ? [] : packagingDefaults(materials, orderToEdit?.sellerId ?? orderToEdit?.personalSellerId ?? user.id, shop.users))).map(line => [line.materialId, String(line.quantity)])));
+  const [explicitNoPackaging, setExplicitNoPackaging] = useState(orderToEdit?.packagingSelection?.length === 0);
+  const plannedRecipe = Object.entries(packagingDraft).map(([materialId, quantity]) => ({ materialId: Number(materialId), quantity: Number(quantity) }));
+  const packagingPreview = estimatePackagingRecipe(materials, packagingPurchases, plannedRecipe);
+  const packingAmount = trackedPackaging ? editablePackaging ? plannedRecipe.length === 0 && !explicitNoPackaging ? defaultPacking(shop) : packagingPreview.totalCost ?? defaultPacking(shop) : orderToEdit!.packing : toMoney(packing);
   const firstMemberId = Math.min(...shop.users.map(member => member.id));
   const [otherOwnerGetsProfit, setOtherOwnerGetsProfit] = useState(() => (orderToEdit?.sellerId ?? user.id) === firstMemberId);
   const usesSaleTotal = !purchase && pricingMode === "bundle";
@@ -1299,13 +1355,13 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
   const discount = agreedTotals.reduce((amount, agreed, i) =>
     amount + Math.max(0, Number(rows[i].line.quantity) * (rows[i].listPrice ?? 0) - agreed), 0);
   const net = usesNet ? toMoney(netAfterShipping, true) : gross - toMoney(fee) - toMoney(shipping);
-  const afterPacking = net - toMoney(packing);
+  const afterPacking = net - packingAmount;
   const expectedReceipt = usesNet ? net + (shippingPayer ? toMoney(shipping) : 0) : gross - toMoney(fee);
   const totalDifference = toMoney(total) - sum;
   const quoteUsers = [...shop.users].sort((a, b) => a.id - b.id);
-  const quote = !orderToEdit && canPreviewPrices && Number.isSafeInteger(net) && Number.isSafeInteger(toMoney(packing))
+  const quote = !orderToEdit && canPreviewPrices && Number.isSafeInteger(net) && Number.isSafeInteger(packingAmount)
     ? estimateQuote(rows.map(({ line }, i) => ({ productId: Number(line.productId), quantity: Number(line.quantity),
-      lotId: line.lotId ? Number(line.lotId) : undefined, agreedTotal: agreedTotals[i] })), shop.purchases, net, toMoney(packing), quoteUsers[0].id,
+      lotId: line.lotId ? Number(line.lotId) : undefined, agreedTotal: agreedTotals[i] })), shop.purchases, net, packingAmount, quoteUsers[0].id,
       undefined, sellerId, otherOwnerGetsProfit, selectedDate)
     : null;
   const minimumProfit = shop.settings.minimumSaleProfit ?? 0;
@@ -1338,6 +1394,8 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
         payment: paid ? paymentPayload(data, sum, shop.users) : undefined,
       };
     }
+    if (editablePackaging && packagingPreview.invalidSelection) throw new Error("Seçili ambalajların adetlerini kontrol et.");
+    if (editablePackaging && plannedRecipe.length === 0 && !explicitNoPackaging) throw new Error("Bu siparişte hiç ambalaj kullanılmayacağını onayla veya malzeme seç.");
     return {
       id: orderToEdit?.id, revision: orderToEdit?.revision, sellerId: orderToEdit ? undefined : sellerId,
       platform, date, reference: field(data, "reference").trim() || undefined,
@@ -1345,9 +1403,10 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       saleTotal: usesSaleTotal ? requiredMoney(saleTotal) : undefined,
       netAfterShipping: usesNet ? requiredMoney(netAfterShipping, true) : undefined,
       platformFee: usesNet ? undefined : requiredMoney(fee), shipping: !usesNet || shippingPayer ? requiredMoney(shipping) : undefined,
-      packing: requiredMoney(packing),
+      packing: trackedPackaging ? packingAmount : requiredMoney(packing),
+      ...(editablePackaging ? { packagingSelection: plannedRecipe } : {}),
       shippingPayerId: shippingPayer ? Number(shippingPayer) : null,
-      packingPayerId: field(data, "packingPayerId") ? Number(field(data, "packingPayerId")) : null,
+      packingPayerId: trackedPackaging ? null : field(data, "packingPayerId") ? Number(field(data, "packingPayerId")) : null,
     };
   })}>
     <div className="form-row">
@@ -1370,7 +1429,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
     </details>}
     {!purchase && !orderToEdit && <fieldset className="line-editor">
       <legend>Satışı yapan kişi</legend>
-      <label>Kim sattı?<select value={sellerId} onChange={event => { const selected = Number(event.target.value); setSellerId(selected); setOtherOwnerGetsProfit(selected === firstMemberId); }} required>
+      <label>Kim sattı?<select value={sellerId} onChange={event => { const selected = Number(event.target.value); setSellerId(selected); setOtherOwnerGetsProfit(selected === firstMemberId); setExplicitNoPackaging(false); setPackagingDraft(Object.fromEntries(packagingDefaults(materials, selected, shop.users).map(line => [line.materialId, String(line.quantity)]))); }} required>
         {shop.users.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
       </select></label>
       <label>Başka ortağın malıysa kâr nasıl paylaşılsın?<select value={otherOwnerGetsProfit ? "owner" : "split"} onChange={event => setOtherOwnerGetsProfit(event.target.value === "owner")}>
@@ -1469,21 +1528,49 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
         </select></label>
         {usesNet && shippingPayer && <p className="subtle">Cepten ödenen kargoyu net tutardan düşülmüş olarak gir. Bankaya beklenen ödeme bu kargo kadar artar.</p>}
       </details>
-      <label>Paketleme maliyeti (₺)<input inputMode="decimal" maxLength={13} value={packing} onChange={event => setPacking(event.target.value)} required /></label>
-      <SaleCostPayer label="Paketlemeyi ayrıca cebinden ödeyen (isteğe bağlı)" name="packingPayerId" users={shop.users} payerId={orderToEdit?.packingPayerId} />
-      <p className="subtle">Paketleme maliyeti standart tahmin olarak satış kârından düşülür. Yalnız bu sipariş için gerçekten ayrıca ödendi ve önceden gider yazılmadıysa ödeyeni seç; o zaman kasada satış masrafı ve ortaklar hesabında ödeme oluşur. Önceden gider yazılan ambalaj veya sadece tahmin için boş bırak.</p>
+      {legacyPending && <div className="listing-note"><label className="check"><input type="checkbox" checked={convertLegacyPackaging} onChange={event => setConvertLegacyPackaging(event.target.checked)} />Bu eski bekleyen siparişe ambar maliyet planı ekle</label><p>İşaretlersen bu siparişin ambalajını seçebilirsin. Önceden kaydedilmiş ve paketlenmiş satışlar değişmez.</p></div>}
+      {editablePackaging ? <fieldset className="line-editor">
+        <legend>Bu siparişte kullanılacak ambalaj</legend>
+        <p className="subtle">{legacyPending && orderToEdit?.sellerId == null && orderToEdit?.personalSellerId == null ? "Bu eski siparişin satıcısı doğrulanmadı; ambalajı kendin seç." : getMember(shop.users, sellerId) + " için önerilen seçim hazır."} Kutuyu, kartviziti, stickerı ve diğer malzemeleri işaretleyip adetini değiştirebilirsin. Satıcı değişirse öneri yeniden yüklenir.</p>
+        {(!materials.some(material => packagingMaterialKind(material.name) === "box") || sellerId !== firstMemberId && (!materials.some(material => packagingMaterialKind(material.name) === "card") || !materials.some(material => packagingMaterialKind(material.name) === "sticker"))) && <p className="listing-note">Satıcıya önerilen bazı malzemeler Ambar Stoğu'nda tanımlı değil. Gerekiyorsa önce malzeme ekle.</p>}
+        {materials.map(material => {
+          const selected = Object.hasOwn(packagingDraft, material.id);
+          const line = packagingPreview.lines.find(line => line.materialId === material.id);
+          return <div className="packaging-recipe-row" key={material.id}>
+            <label className="check"><input type="checkbox" checked={selected} onChange={event => { setExplicitNoPackaging(false); setPackagingDraft(current => {
+              if (event.target.checked) return { ...current, [material.id]: String(Math.max(1, material.perOrder)) };
+              const updated = { ...current }; delete updated[material.id]; return updated;
+            }); }}/><strong>{material.name}</strong></label>
+            {selected && <label>Adet<input aria-label={material.name + " adet"} type="number" min={1} max={100000} step={1} inputMode="numeric" value={packagingDraft[material.id]} onChange={event => setPackagingDraft(current => ({ ...current, [material.id]: event.target.value }))} required /></label>}
+            <span className="subtle">Fiziksel {material.quantity} adet · {selected && line ? line.cost == null ? "Maliyet belirsiz" : money(line.cost) : "Seçilmedi"}</span>
+            {!!line?.missingQuantity && <span className="pill warning">{line.missingQuantity} adet maliyetli stok eksik</span>}
+          </div>;
+        })}
+        {!materials.length && <Empty>Henüz ambalaj malzemesi tanımlı değil.</Empty>}
+        {plannedRecipe.length === 0 ? <div className="stack"><label className="check"><input type="checkbox" checked={explicitNoPackaging} onChange={event => setExplicitNoPackaging(event.target.checked)} />Bu siparişte hiç ambalaj kullanılmayacak</label><p className="subtle">{explicitNoPackaging ? "Maliyet 0; stok düşülmez." : "Malzeme seç veya ambalaj kullanılmayacağını açıkça onayla."}</p></div> :
+          packagingPreview.totalCost == null ? <p className="listing-note">Gerçek paketleme maliyeti henüz bilinmiyor. Geçici manuel tahmin {money(packingAmount)}. Siparişi kaydedebilirsin; paketlerken yeterli fiyatlı parti gerekiyor.</p> :
+          <div className="form-totals"><div className="inline"><span>Tahmini FIFO ambalaj maliyeti</span><strong>{money(packagingPreview.totalCost)}</strong></div>
+            {packagingPreview.payers.map(payer => <div className="inline" key={payer.payerId}><span>Alımı ödeyen: {getMember(shop.users, payer.payerId)}</span><strong>{money(payer.amount)}</strong></div>)}
+          </div>}
+        <p className="subtle">Ambalaj alış bedeli daha önce kasadan çıkmıştır. Satış kaydında yeni nakit ödeme oluşmaz; paketlendiğinde fiilen kullanılan miktar ve gerçek maliyet kesinleşir.</p>
+      </fieldset> : trackedPackaging ? <div className="form-totals"><div className="inline"><span>Kesinleşmiş ambalaj maliyeti</span><strong>{money(packingAmount)}</strong></div><p className="subtle">Paketlemede tüketilen parti ve maliyet değiştirilemez.</p></div> : <>
+        <label>Paketleme maliyeti (₺)<input inputMode="decimal" maxLength={13} value={packing} onChange={event => setPacking(event.target.value)} required /></label>
+        <SaleCostPayer label="Paketlemeyi ayrıca cebinden ödeyen (isteğe bağlı)" name="packingPayerId" users={shop.users} payerId={orderToEdit?.packingPayerId} />
+        <p className="subtle">Eski satışın manuel maliyeti korunuyor. Yalnız bu sipariş için gerçekten ayrı ödeme yapılmışsa ödeyeni seç.</p>
+      </>}
       <div className="form-totals" aria-live="polite">
         <div className="inline"><span>Liste toplamı</span><strong>{money(listTotal)}</strong></div>
         <div className="inline"><span>Brüt satış</span><strong>{Number.isFinite(gross) ? money(gross) : "—"}</strong></div>
         <div className="inline"><span>İndirim</span><strong>{canPreviewPrices ? money(discount) : "—"}</strong></div>
         {(!usesNet || shippingPayer) && <div className="inline"><span>Platformdan beklenen ödeme</span><strong>{Number.isFinite(expectedReceipt) ? money(expectedReceipt) : "—"}</strong></div>}
         <div className="inline"><span>Kargo ve kesinti sonrası net</span><strong>{Number.isFinite(net) ? money(net) : "—"}</strong></div>
-        <div className="inline"><span>Paketleme sonrası kalan</span><strong>{Number.isFinite(afterPacking) ? money(afterPacking) : "—"}</strong></div>
+        <div className="inline"><span>{editablePackaging && packagingPreview.totalCost == null ? "Yedek tahmine göre paketleme sonrası kalan" : "Paketleme sonrası kalan"}</span><strong>{Number.isFinite(afterPacking) ? money(afterPacking) : "—"}</strong></div>
       </div>
     </>}
     {!purchase && !orderToEdit && canPreviewPrices && <Panel title="Teklif ve ortak payı önizlemesi">
       {quote ? <>
         <p>Toplam stok maliyeti <strong>{money(quote.costTotal)}</strong> · Tahmini sipariş kârı <strong>{money(quote.margin)}</strong></p>
+        {editablePackaging && packagingPreview.totalCost == null && <p className="listing-note">Paketleme maliyeti bilinmediği için bu kâr geçici yedek tahmine dayanıyor; kesin tutar paketleme sırasında oluşacak.</p>}
         <p className="subtle">Aşağıdaki stok iadesi ve kâr payı iki ayrı tutardır. Satışı kaydetmeden önce dağılımı kontrol et.</p>
         {quote.margin < minimumProfit && <p className="form-error" role="status">{quote.margin < 0 ? "Bu teklif zarar ettiriyor. " : ""}Asgari kâr hedefi için masraflar sonrası {money(minimumProfit - quote.margin)} daha gerekiyor.</p>}
         <Table headers={["Ortak", "Tahmini stok iadesi", "Tahmini kâr payı"]} rows={quoteUsers.map((member, i) => [
@@ -1525,7 +1612,7 @@ function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (e
   const amounts: [string, number][] = [
     ["Brüt satış", order.gross], ["İndirim", order.discount],
     ...deductions,
-    ["Kargo ve kesinti sonrası net", net], ["Paketleme", order.packing], ["Paketleme sonrası kalan", net - order.packing],
+    ["Kargo ve kesinti sonrası net", net], [order.packagingSelection !== undefined && !order.packagingPackedDate ? "Paketleme tahmini" : "Paketleme", order.packing], ["Paketleme sonrası kalan", net - order.packing],
     ["Toplam stok maliyeti", order.cost], ["Sipariş kârı", order.profit],
   ];
   return <div className="stack">
@@ -1548,7 +1635,21 @@ function OrderDetail({ order, shop, open }: { order: Order; shop: Shop; open: (e
     </div>
     <p className="subtle">Ekleyen {getMember(users, order.actorId)}</p>
     {order.shippingPayerId != null && <p>Kargoyu ödeyen {getMember(users, order.shippingPayerId)}</p>}
-    {order.packingPayerId != null ? <p>Paketlemeyi ödeyen {getMember(users, order.packingPayerId)}</p> : order.packing > 0 && <p className="subtle">Paketleme tahmini maliyet: {money(order.packing)} · Ayrı nakit ödeme kaydedilmemiş.</p>}
+    {order.packagingSelection !== undefined ? <Panel title="Ambalaj kullanımı">
+      {order.packagingPackedDate ? <>
+        <p>Kesinleşme: {dateLabel(order.packagingPackedDate)} · Tüketilen maliyet <strong>{money(order.packing)}</strong></p>
+        {order.packagingAllocations?.length ? <Table headers={["Malzeme", "Alım partisi", "Adet", "Gerçek maliyet", "Alımı ödeyen"]} rows={order.packagingAllocations.map(allocation => [
+          shop.packagingMaterials.find(material => material.id === allocation.materialId)?.name ?? "#" + allocation.materialId,
+          "#" + allocation.lotId, allocation.quantity, money(allocation.cost), getMember(users, allocation.payerId),
+        ])}/> : <p className="subtle">Bu siparişte ambalaj kullanılmadı.</p>}
+        <p className="subtle">Malzeme alışı ambarda önceden kaydedildi; paketleme yeniden kasa gideri oluşturmaz.</p>
+      </> : <>
+        <p className="subtle">{order.status === "cancelled" ? "İptal edildi; ambalaj tüketimi yok." : "Henüz paketlenmedi; kaydedilen maliyet yaklaşık tahmindir."}</p>
+        {!!order.packagingSelection.length && <Table headers={["Planlanan malzeme", "Adet"]} rows={order.packagingSelection.map(item => [
+          shop.packagingMaterials.find(material => material.id === item.materialId)?.name ?? "#" + item.materialId, item.quantity,
+        ])}/>}
+      </>}
+    </Panel> : order.packingPayerId != null ? <p>Paketlemeyi ödeyen {getMember(users, order.packingPayerId)}</p> : order.packing > 0 && <p className="subtle">Eski paketleme tahmini: {money(order.packing)} · Ayrı nakit ödeme kaydedilmemiş.</p>}
     {!!order.returnShippingCosts?.length && <Panel title="Ek iade / iptal kargosu">
       <Table headers={["Tarih", "Tutar", "Ödeyen", "Zararı karşılayan"]} rows={order.returnShippingCosts.map(cost => [
         dateLabel(cost.date), money(cost.amount), cost.payerId == null ? "Belirsiz" : getMember(users, cost.payerId),
@@ -1777,6 +1878,59 @@ function TransferAllocationForm({ transfer, shop, busy, save }: {
   </form>;
 }
 
+function PackagingPackPreview({ order, shop }: { order: Order; shop: Shop }) {
+  const [date, setDate] = useState(today);
+  const selection = order.packagingSelection ?? [];
+  const estimate = estimatePackagingRecipe(shop.packagingMaterials, shop.packagingPurchases ?? [], selection, date);
+  return <div className="stack">
+    <label>Paketleme tarihi<input name="date" type="date" min="2000-01-01" value={date} onChange={event => setDate(event.target.value)} required/></label>
+    <h3>Paketlemede tüketilecek ambalaj</h3>
+    {selection.length ? <Table headers={["Malzeme", "Adet", "Seçilen tarihe göre FIFO tahmini"]} rows={estimate.lines.map(line => [
+      shop.packagingMaterials.find(material => material.id === line.materialId)?.name ?? "#" + line.materialId,
+      line.quantity, line.cost == null ? "Maliyetli stok yetersiz" : money(line.cost),
+    ])}/> : <p>Ambalaj seçilmedi; tüketim olmayacak.</p>}
+    {estimate.totalCost == null ? <p className="form-error">Yeterli maliyetli ambalaj stoğu yok. Alım kaydını ekleyip tekrar dene. Kayıt tarihi ve mevcut stok, sunucuda tekrar doğrulanır.</p> :
+      <div className="form-totals"><div className="inline"><span>Seçilen tarihte tahmini gerçek maliyet</span><strong>{money(estimate.totalCost)}</strong></div>
+        {estimate.payers.map(payer => <div className="inline" key={payer.payerId}><span>Alışı ödeyen {getMember(shop.users, payer.payerId)}</span><strong>{money(payer.amount)}</strong></div>)}
+      </div>}
+    <p className="subtle">Paketleme onaylanınca fiili tüketim ve maliyet sunucuda FIFO ile kesinleşir; stok yeniden doğrulanır.</p>
+  </div>;
+}
+
+function PackagingPurchaseForm({ material, shop, user, busy, save }: {
+  material?: PackagingMaterial; shop: Shop; user: Member; busy: boolean; save: Save;
+}) {
+  const [materialId, setMaterialId] = useState(String(material?.id ?? ""));
+  const [quantity, setQuantity] = useState("1");
+  const [mode, setMode] = useState<"total" | "unit">("total");
+  const [price, setPrice] = useState("");
+  const units = Number(quantity);
+  const cost = toMoney(price);
+  const totalCost = mode === "total" ? cost : cost * units;
+  const valid = materialId !== "" && Number.isSafeInteger(units) && units > 0 && units <= 100000 && Number.isSafeInteger(totalCost) && totalCost > 0;
+  return <form className="form" onSubmit={event => save(event, "packaging-purchase", data => {
+    if (!valid) throw new Error("Malzeme, pozitif adet ve alış tutarını kontrol et.");
+    return { materialId: Number(materialId), quantity: units, totalCost, payerId: Number(field(data, "payerId")), date: field(data, "date"), note: field(data, "note").trim() || undefined };
+  })}>
+    <label>Malzeme<select value={materialId} onChange={event => setMaterialId(event.target.value)} required>
+      <option value="" disabled>Malzeme seç</option>{shop.packagingMaterials.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+    </select></label>
+    <label>Alınan adet<input type="number" min={1} max={100000} step={1} inputMode="numeric" value={quantity} onChange={event => setQuantity(event.target.value)} required /></label>
+    <label>Alış fiyatı nasıl girilsin?<select value={mode} onChange={event => { setMode(event.target.value as typeof mode); setPrice(""); }}>
+      <option value="total">Fatura / toplam alış maliyeti</option><option value="unit">Birim maliyet × adet</option>
+    </select></label>
+    <label>{mode === "total" ? "Toplam alış maliyeti (₺)" : "Birim alış maliyeti (₺)"}<input inputMode="decimal" value={price} onChange={event => setPrice(event.target.value)} maxLength={13} placeholder="0,00" required /></label>
+    <div className="form-row"><MemberField label="Alışı ödeyen kişi" name="payerId" users={shop.users} defaultId={user.id} /><DateField label="Alış / ödeme tarihi"/></div>
+    <label>Not (isteğe bağlı)<textarea name="note" maxLength={500} rows={3}/></label>
+    <div className="form-totals" aria-live="polite">
+      <div className="inline"><span>Birim maliyet (yaklaşık)</span><strong>{valid ? money(totalCost / units) : "—"}</strong></div>
+      <div className="inline"><span>Toplam alış ve kasa çıkışı</span><strong>{valid ? money(totalCost) : "—"}</strong></div>
+    </div>
+    <p className="listing-note">Bu tutar yalnız bir kez ambalaj alımı olarak kasaya kaydedilir. Kâr maliyeti kullanıldığı siparişte oluşur. Önceden gider kaydedilmiş bir alımı tekrar girme.</p>
+    <button type="submit" disabled={!valid || busy}>{busy ? "Kaydediliyor…" : "Ambalaj alımını kaydet"}</button>
+  </form>;
+}
+
 function getTitle(editor: Editor) {
   switch (editor.type) {
     case "product": return editor.product ? "Ürünü düzenle" : "Ürün ekle";
@@ -1798,7 +1952,8 @@ function getTitle(editor: Editor) {
     case "stock-loss": return "Hasar veya kayıp kaydet";
     case "stock-loss-delete": return "Hasar/kayıp kaydını geri al";
     case "packaging-material": return editor.material ? "Ambalaj malzemesini düzenle" : "Ambalaj malzemesi ekle";
-    case "packaging-move": return "Ambalaj stok hareketi";
+    case "packaging-move": return "Maliyetsiz ambar stok hareketi";
+    case "packaging-purchase": return "Ambalaj alımı ekle";
     case "receipt": return "Tahsilatı kaydet";
     case "order-detail": return "Sipariş detayı";
     case "order-share": return "Satışın ortaklık payını gir";
@@ -1852,7 +2007,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
       return <form className="form" onSubmit={event => save(event, "settings", data => ({
         defaultPacking: requiredMoney(field(data, "defaultPacking")),
       }))}>
-        <AmountField label="Sipariş başına paketleme (₺)" name="defaultPacking" value={moneyInput(editor.defaultPacking)} />
+        <AmountField label="Maliyet bilinmiyorsa yedek paketleme tahmini (₺)" name="defaultPacking" value={moneyInput(editor.defaultPacking)} />
         <SaveButton busy={busy} />
       </form>;
     case "order-share":
@@ -1954,15 +2109,18 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
           <label>Düşük stok eşiği<input name="lowThreshold" type="number" min={0} max={100000} defaultValue={editor.material?.lowThreshold ?? 5} required /></label>
           <label>Sipariş başına kullanılan adet<input name="perOrder" type="number" min={0} max={100000} defaultValue={editor.material?.perOrder ?? 1} required /></label>
         </div>
-        <p className="subtle">Sipariş Paketlendi olarak işaretlenince bu adet otomatik düşülür. Elle kullanım takibi için sıfır gir.</p>
+        <p className="subtle">Yeni satışta bu adet önerilir; satıcıya göre varsayılan Kutu, Kartvizit ve Sticker seçimi düzenlenebilir. Eski satışların tanımlı otomatik tüketim ayarı korunur.</p>
         <SaveButton busy={busy} />
       </form>;
+    case "packaging-purchase":
+      return <PackagingPurchaseForm material={editor.material} shop={shop} user={user} busy={busy} save={save} />;
     case "packaging-move":
       return <form className="form" onSubmit={event => save(event, "packaging-move", data => ({
         id: editor.material.id, quantity: Number(field(data, "quantity")), direction: field(data, "direction"), date: field(data, "date"), note: field(data, "note"),
       }))}>
         <p>{editor.material.name} · Eldeki {editor.material.quantity} adet</p>
-        <label>İşlem<select name="direction"><option value="in">Stok girişi</option><option value="out">Elle kullanım / çıkış</option></select></label>
+        <p className="listing-note">Bu hareket yalnızca fiziksel adedi düzeltir; alış maliyeti ve ödeyen kaydedilmez. Gerçek alım yaptıysan Ambalaj Alımı Ekle seçeneğini kullan.</p>
+        <label>İşlem<select name="direction"><option value="in">Maliyetsiz adet girişi</option><option value="out">Elle adet çıkışı</option></select></label>
         <label>Adet<input name="quantity" type="number" min={1} max={100000} defaultValue={1} required /></label>
         <DateField /><label>Not<textarea name="note" maxLength={500} rows={3} /></label><SaveButton busy={busy} />
       </form>;
@@ -1986,6 +2144,11 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
       }))}>
         <p>{editor.order.platform} · {editor.order.reference || "#" + editor.order.id}</p>
         {editor.status === "cancelled" && <p className="listing-note">İşlemi onayladığında sipariş iptal edilir ve ürünler stoğa geri eklenir.</p>}
+        {editor.status === "packed" && editor.order.packagingSelection !== undefined && <PackagingPackPreview order={editor.order} shop={shop} />}
+        {editor.status === "packed" && editor.order.packagingSelection === undefined && <div className="listing-note">
+          <p>Bu bekleyen eski siparişin ambalaj planı yok. Eski paketleme hesabını koruyabilir veya önce ambalaj planı ekleyip gerçek maliyeti kullanabilirsin. Fiyatlı ambar partileri plansız tüketilmez.</p>
+          <button type="button" onClick={() => open({ type: "order-edit", order: editor.order })}>Önce ambalaj planı ekle</button>
+        </div>}
         {editor.status === "returned" && <fieldset className="line-editor">
           <legend>Stoğa geri eklenecek satılabilir adetler</legend>
           {products.map(product => <label key={product.productId}>
@@ -1993,7 +2156,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
             <input name={"return-" + product.productId} type="number" inputMode="numeric" min={0} max={product.quantity} step={1} defaultValue={0} required />
           </label>)}
         </fieldset>}
-        <DateField label={editor.status === "returned" ? "İade tarihi" : editor.status === "cancelled" ? "İptal tarihi" : "Paketleme tarihi"} />
+        {!(editor.status === "packed" && editor.order.packagingSelection !== undefined) && <DateField label={editor.status === "returned" ? "İade tarihi" : editor.status === "cancelled" ? "İptal tarihi" : "Paketleme tarihi"} />}
         {editor.status !== "packed" && <ReturnShippingFields order={editor.order} users={shop.users} />}
         <SaveButton busy={busy}>{editor.status === "cancelled" ? "İptali onayla" : "Kaydet"}</SaveButton>
       </form>;

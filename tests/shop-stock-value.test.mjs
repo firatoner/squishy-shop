@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { packagingDefaults, estimatePackagingRecipe, estimateSellerPackagingDefaults } from "../lib/shop-packaging.ts";
 import { calculateStockValue, historicalStockRates, stockReceiptHistory } from "../lib/shop-stock-value.ts";
 const data = {
  users: [{id:1,name:"Fırat"},{id:2,name:"Mert"}],
@@ -120,4 +121,48 @@ test("partner projection returns capital to actual payer, splits shared profit, 
  const loss=calculateStockValue(fixture,{Dolap:90,Gardrops:10,shipping:{Dolap:0,Gardrops:0},packing:1000});
  assert.equal(loss.partnerScenarios.Dolap.reconciliationDifference,0);
  assert.equal(loss.partnerScenarios.Dolap.estimatedProfit,-54000);
+});
+
+test("seller packaging defaults, FIFO priced lots and actual payer costs",()=>{
+ const materials=[{id:1,name:"Kutu",quantity:5,perOrder:1},{id:2,name:"Kartvizit",quantity:5,perOrder:0},{id:3,name:"Sticker",quantity:5,perOrder:2},{id:4,name:"Diğer",quantity:4,perOrder:1}];
+ const users=[{id:2,name:"Mert"},{id:1,name:"Fırat"}];
+ const lots=[
+  {id:2,materialId:1,date:"2026-12-02",quantity:2,remaining:2,totalCost:400,remainingCost:400,payerId:2},
+  {id:1,materialId:1,date:"2026-12-01",quantity:3,remaining:1,totalCost:301,remainingCost:101,payerId:1},
+  {id:3,materialId:2,date:"2026-12-01",quantity:4,remaining:4,totalCost:100,remainingCost:100,payerId:2},
+  {id:4,materialId:3,date:"2026-12-01",quantity:5,remaining:5,totalCost:25,remainingCost:25,payerId:1}
+ ];
+ assert.deepEqual(packagingDefaults(materials,1,users),[{materialId:1,quantity:1}]);
+ assert.deepEqual(packagingDefaults(materials,2,users),[{materialId:1,quantity:1},{materialId:2,quantity:1},{materialId:3,quantity:2}]);
+ assert.equal(estimatePackagingRecipe(materials,lots,packagingDefaults(materials,1,users)).totalCost,101);
+ const mert=estimatePackagingRecipe(materials,lots,packagingDefaults(materials,2,users));
+ assert.equal(mert.totalCost,136);
+ assert.deepEqual(mert.payers,[{payerId:1,amount:111},{payerId:2,amount:25}]);
+ const fifo=estimatePackagingRecipe(materials,lots,[{materialId:1,quantity:2}]);
+ assert.equal(fifo.totalCost,301);
+ assert.deepEqual(fifo.payers,[{payerId:1,amount:101},{payerId:2,amount:200}]);
+ const presets=estimateSellerPackagingDefaults(materials,lots,users,1000);
+ assert.deepEqual(presets.map(p=>[p.name,p.unitCost,p.cost]),[["Fırat",101,101],["Mert",136,136]]);
+ const fallback=estimateSellerPackagingDefaults(materials.map(m=>({...m,quantity:0})),[],users,1000);
+ assert.deepEqual(fallback.map(p=>[p.name,p.unitCost,p.cost]),[["Fırat",null,1000],["Mert",null,1000]]);
+ const unpriced=estimatePackagingRecipe(materials,lots,[{materialId:1,quantity:4}]);
+ assert.equal(unpriced.totalCost,null);
+ assert.equal(unpriced.knownCost,501);
+ assert.equal(unpriced.missingQuantity,1);
+ assert.equal(unpriced.lines[0].availableQuantity,5);
+ assert.equal(estimatePackagingRecipe(materials,lots,[{materialId:1,quantity:2}],"2026-12-01").totalCost,null);
+ assert.equal(estimatePackagingRecipe(materials,lots,[{materialId:1,quantity:-1}]).totalCost,null);
+});
+test("per-seller packaging costs aggregate product and partner projections consistently",()=>{
+ const fixture=structuredClone(data);
+ fixture.purchases[0].lines[0].ownerId=1;
+ fixture.purchases[1].lines[0].ownerId=null;
+ fixture.purchases[1].lines[0].ownershipKind="shared";
+ const result=calculateStockValue(fixture,{Dolap:0,Gardrops:0,shipping:{Dolap:0,Gardrops:0},packing:1000,packingByOwner:{1:300},packingCommon:800});
+ assert.equal(result.rows.find(r=>r.id===1).platforms.Gardrops.packing,600);
+ assert.equal(result.rows.find(r=>r.id===2).platforms.Gardrops.packing,800);
+ assert.equal(result.projections.Gardrops.packing,1400);
+ assert.equal(result.partnerScenarios.Gardrops.reconciliationDifference,0);
+ assert.equal(result.partnerScenarios.Gardrops.estimatedNet,result.projections.Gardrops.net);
+ assert.equal(result.ownerProjections[0].platforms.Gardrops.profit,15400);
 });

@@ -1,3 +1,5 @@
+import type { PackagingMaterialInput, PackagingPurchaseInput } from "./shop-packaging.ts";
+
 export const stockPlatforms = ["Dolap", "Gardrops"] as const;
 export type StockPlatform = typeof stockPlatforms[number];
 type Payment = { payerId: number; amount: number };
@@ -8,8 +10,10 @@ export type StockValueData = {
   purchases: { total: number; payerId: number | null; openingPayerId?: number | null; paymentDate: string | null; payments: Payment[]; lines: { productId: number; quantity: number; usedQuantity: number; unitCost: number; ownerId?: number | null; ownershipKind?: "personal" | "shared" | "legacy"; firstPartnerShare: number | null }[] }[];
   orders: { platform: string; status: string; gross: number; receiptAmount: number | null; receiptDate: string | null; shipping: number; netAfterShipping?: number | null; shippingPayerId?: number | null; refunds?: unknown[]; lines?: HistoricOrderLine[] }[];
   settings: { defaultPacking: number };
+  packagingMaterials?: PackagingMaterialInput[];
+  packagingPurchases?: PackagingPurchaseInput[];
 };
-export type StockAssumptions = Record<StockPlatform, number | null> & { packing: number | null; shipping?: Partial<Record<StockPlatform,number | null>> };
+export type StockAssumptions = Record<StockPlatform, number | null> & { packing: number | null; packingByOwner?: Record<number,number|null>; packingCommon?: number|null; shipping?: Partial<Record<StockPlatform,number | null>> };
 export type StockBreakdown = { name: string; units: number; cost: number };
 type Row = StockBreakdown & { id: number; ownerNames: string[]; Dolap: number | null; Gardrops: number | null };
 type History = { count: number; units: number; gross: number; receipt: number; externalShipping: number; mixedCount: number; attributedCount:number };
@@ -181,7 +185,15 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
   rows.push(...lotByProduct.values());
   for (const p of data.products) unmatched += Math.abs(p.stock - (lotByProduct.get(p.id)?.units ?? 0));
   rows.sort((a,b) => b.cost - a.cost);
+  function packingForLot(lot:LotScenario) {
+    const v=lot.ownerId!=null&&assumptions.packingByOwner&&Object.hasOwn(assumptions.packingByOwner,lot.ownerId)
+      ? assumptions.packingByOwner[lot.ownerId]
+      : lot.ownerId==null&&assumptions.packingCommon!==undefined ? assumptions.packingCommon : assumptions.packing;
+    return v!=null&&safeInt(v)?v:null;
+  }
   const detailedRows=rows.map(row=>{
+    const packingAmounts=scenarioLots.filter(lot=>lot.productId===row.id).map(lot=>{const unit=packingForLot(lot);return unit==null?null:unit*lot.units;});
+    const rowPacking=packingAmounts.some(amount=>amount==null)?null:packingAmounts.reduce<number>((sum,amount)=>sum+(amount??0),0);
     const platforms=Object.fromEntries(stockPlatforms.map(platform=>{
       const observed=history.products.get(row.id)?.[platform]??summarize(blankHistory());
       const deduction=chooseRate(assumptions[platform],observed.deductionRate,history.platform[platform].deductionRate,observed.count);
@@ -192,7 +204,7 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
       const unitShipping=price==null||shipping.rate==null?null:Math.round(price*shipping.rate/100);
       const receipt=unitReceipt==null?null:unitReceipt*row.units;
       const externalShipping=unitShipping==null?null:unitShipping*row.units;
-      const packing=assumptions.packing==null||!safeInt(assumptions.packing)||price==null?null:assumptions.packing*row.units;
+      const packing=price==null?null:rowPacking;
       const net=receipt==null||externalShipping==null||packing==null?null:receipt-externalShipping-packing;
       const profit=net==null?null:net-row.cost;
       return [platform,{history:observed,deduction,shipping,price,unitReceipt,unitShipping,unitProfit:profit==null?null:Math.round(profit/row.units),gross,receipt,externalShipping,packing,net,profit}];
@@ -220,8 +232,9 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
       if(lot.kind==="legacy-shared"||lot.kind==="shared")commonUnits+=lot.units;
       else if(lot.kind==="personal")personalUnits+=lot.units;
       else unknownOwnerUnits+=lot.units;
-      if(projection.unitReceipt==null||projection.unitShipping==null||assumptions.packing==null||!safeInt(assumptions.packing))continue;
-      const amount=(projection.unitReceipt-projection.unitShipping-assumptions.packing)*lot.units;
+      const unitPacking=packingForLot(lot);
+      if(projection.unitReceipt==null||projection.unitShipping==null||unitPacking==null)continue;
+      const amount=(projection.unitReceipt-projection.unitShipping-unitPacking)*lot.units;
       const profit=amount-lot.cost;
       estimatedUnits+=lot.units;estimatedNet+=amount;estimatedCost+=lot.cost;estimatedProfit+=profit;
       const category=lot.kind==="personal"?"personal":lot.kind==="shared"||lot.kind==="legacy-shared"?"common":"unknown";
@@ -253,8 +266,9 @@ export function calculateStockValue(data: StockValueData, assumptions: StockAssu
       for (const lot of lots) {
         const row=detailedRows.find(r=>r.id===lot.productId)!;
         const projection=row.platforms[platform];
-        if (projection.unitReceipt==null||projection.unitShipping==null||assumptions.packing==null||!safeInt(assumptions.packing)) { unknown=true; continue; }
-        const amount=(projection.unitReceipt-projection.unitShipping-assumptions.packing)*lot.units;
+        const unitPacking=assumptions.packingByOwner&&Object.hasOwn(assumptions.packingByOwner,user.id)?assumptions.packingByOwner[user.id]:assumptions.packing;
+        if (projection.unitReceipt==null||projection.unitShipping==null||unitPacking==null||!safeInt(unitPacking)) { unknown=true; continue; }
+        const amount=(projection.unitReceipt-projection.unitShipping-unitPacking)*lot.units;
         net+=amount; profit+=amount-lot.cost; pricedUnits+=lot.units;
       }
       return [platform,{net:unknown?null:net,profit:unknown?null:profit,pricedUnits}];

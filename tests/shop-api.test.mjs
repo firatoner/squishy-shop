@@ -126,3 +126,28 @@ test("transfer matching validates actual receivables without changing the transf
   const latePaid={...state,purchases:[{id:1,payerId:1,paymentDate:"2026-12-02",total:10000}]};
   assert.throws(()=>prepareTransferAllocation(latePaid,input));
 });
+
+test("packaging purchases and explicit per-sale plans validate independently of legacy packing", async () => {
+  const writes=[];
+  const env={secureCookies:false,async rpc(group,{p_action,p_data}) {
+    if(group==="auth"&&p_action==="session") return {user:{id:1}};
+    writes.push({group,p_action,p_data});return {ok:true};
+  }};
+  const call=(action,body)=>handleShopRequest(new Request("http://shop.test/api/"+action,{method:"POST",
+    headers:{"Content-Type":"application/json",Origin:"http://shop.test",Cookie:"squishy_session="+"a".repeat(43)},
+    body:JSON.stringify(body)}),action,env);
+  const p={materialId:1,quantity:8,totalCost:6400,payerId:2,date:"2026-12-01",note:"bulk"};
+  assert.equal((await call("packaging-purchase",p)).status,200);
+  assert.equal(writes[0].group,"inventory_write");assert.deepEqual(writes[0].p_data,p);
+  assert.equal((await call("packaging-purchase",{...p,totalCost:0})).status,400);
+  const order={platform:"Dolap",date:"2026-12-01",sellerId:1,platformFee:0,shipping:0,
+    lines:[{productId:1,quantity:1,agreedPrice:10000}],packagingSelection:[],packing:0};
+  assert.equal((await call("order-by-seller",order)).status,200);
+  assert.deepEqual(writes[1].p_data.packagingSelection,[]);
+  assert.equal(writes[1].p_data.packingPayerId,null);
+  assert.equal((await call("order-by-seller",{...order,packagingSelection:[{materialId:1,quantity:1},{materialId:1,quantity:2}]})).status,400);
+  assert.equal((await call("order-by-seller",{...order,packagingSelection:[{materialId:1,quantity:0}]})).status,400);
+  assert.equal((await call("order-by-seller",{...order,packagingSelection:undefined,packing:500,packingPayerId:1})).status,200);
+  assert.equal(writes[2].p_data.packagingSelection,undefined);
+  assert.equal(writes[2].p_data.packingPayerId,1);
+});
