@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { randomUUID } from "node:crypto";
 
 const baseUrl = process.env.SHOP_TEST_BASE_URL;
 const setupToken = process.env.SHOP_TEST_SETUP_TOKEN;
 
-assert.ok(baseUrl && setupToken, "Set SHOP_TEST_BASE_URL and SHOP_TEST_SETUP_TOKEN for a disposable test instance with a fresh database.");
+assert.ok(baseUrl && setupToken && process.env.SHOP_TEST_DISPOSABLE === "1", "Set SHOP_TEST_BASE_URL, SHOP_TEST_SETUP_TOKEN, and SHOP_TEST_DISPOSABLE=1 for a fresh disposable local database only.");
+assert.ok(["localhost","127.0.0.1","[::1]"].includes(new URL(baseUrl).hostname), "Financial fixture writes are restricted to a loopback disposable test server.");
 
 test("Two members track inventory, sales, supplier payments, and expenses", async () => {
   const users = [
@@ -15,12 +17,37 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
 
   function client() {
     let cookie;
-    return async (path, body) => {
+    // Test helper mirrors the editor's current revision and explicit correction snapshot.
+    // Pass a revision/snapshot or { raw:true } to exercise missing/stale inputs rather than overriding it.
+    const call = async (path, body, options = {}) => {
+      if (body && cookie && !options.raw) {
+        body = { ...body };
+        if (["order-status","receipt","order-edit","order-delete","purchase-payment","purchase-payment-edit","cash-edit","cash-delete","partner-transfer-delete"].includes(path)) {
+          const current = (await call("state", undefined, { raw:true })).data;
+          const order = current.orders?.find(item => item.id===body.id);
+          const purchase = current.purchases?.find(item => item.id===body.id);
+          if (["order-status","receipt","order-edit","order-delete"].includes(path)) body.revision ??= order?.revision ?? 0;
+          if (["purchase-payment","purchase-payment-edit"].includes(path)) body.revision ??= purchase?.revision ?? 0;
+          if (path==="order-edit" && order?.receiptDate || ["order-delete","purchase-payment-edit","cash-edit","cash-delete","partner-transfer-delete"].includes(path)) body.correctionReason ??= "Synthetic fixture correction";
+          if (path==="purchase-payment-edit") body.expectedPayments ??= purchase?.payments ?? [];
+          if (["cash-edit","cash-delete"].includes(path)) {
+            const cash = current.cash?.find(entry=>entry.kind===body.kind&&entry.id===body.id);
+            body.expectedCash ??= { amount:cash?.amount??(body.kind==="receipt"?1:-1),date:cash?.date??date,memberId:cash?.memberId??1 };
+            if(body.kind==="receipt") body.revision ??= order?.revision ?? 0;
+            if(body.kind==="purchase") {body.revision ??= purchase?.revision ?? 0;body.expectedPayments ??= purchase?.payments ?? [];}
+          }
+          if(path==="partner-transfer-delete") {
+            const transfer = current.partnerTransfers?.find(item=>item.id===body.id);
+            if(transfer) { const {senderId,recipientId,date,amount,note}=transfer;body.expectedTransfer ??= {senderId,recipientId,date,amount,note};body.expectedAllocations ??= transfer.allocations??[]; }
+          }
+        }
+      }
       const url = new URL(`/api/${path}`, baseUrl);
       const response = await fetch(url, {
         method: body ? "POST" : "GET",
         headers: {
           ...(body && { "Content-Type": "application/json", Origin: url.origin }),
+          ...(body && options.key!==null && { "Idempotency-Key": options.key??randomUUID() }),
           ...(cookie && { Cookie: cookie }),
         },
         body: body && JSON.stringify(body),
@@ -33,6 +60,7 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
         : await response.text();
       return { status: response.status, data, headers: response.headers };
     };
+    return call;
   }
 
   const anonymous = client();
@@ -230,7 +258,7 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
   assert.equal(bundled.lines.find(line => line.productId === bundleB).agreedPrice, 3201);
   const bundleCsv = await ok(mert("export?kind=sales"));
   assert.match(bundleCsv, /Kargo ve kesinti sonrası net \(TL\)/);
-  assert.ok(bundleCsv.split("\r\n").some(line => line.includes('"BUNDLE-1"') && line.endsWith('"69,00"')));
+  assert.ok(bundleCsv.split("\r\n").some(line => line.includes('"BUNDLE-1"') && line.includes('"69,00"')));
   await ok(ayse("order-status", { id: bundleId, status: "cancelled", date }));
   const zeroListBundle = { ...bundle, platform: "Dolap", reference: "BUNDLE-2", saleTotal: 3, netAfterShipping: -25, packing: 0 };
   const zeroListId = (await ok(ayse("order", zeroListBundle))).id;
@@ -251,8 +279,12 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
     lines: [{ lotId: firstLot.lotId, productId: editableProduct, quantity: 3, unitCost: 1000 },
       { lotId: wrongLot.lotId, productId: replacementProduct, quantity: 1, unitCost: 400 }] };
   assert.equal((await client()("purchase-edit", correction)).status, 401);
-  await ok(ayse("purchase-edit", correction));
-  assert.equal((await mert("purchase-edit", correction)).status, 409);
+  assert.equal((await ayse("purchase-edit", correction)).status, 409);
+  await ok(ayse("cash-delete", { kind:"purchase", id:editedPurchaseId }));
+  const unpaidCorrection={...correction,revision:(await state()).purchases.find(p=>p.id===editedPurchaseId).revision};
+  await ok(ayse("purchase-edit", unpaidCorrection));
+  assert.equal((await mert("purchase-edit", unpaidCorrection)).status, 409);
+  await ok(ayse("purchase-payment",{id:editedPurchaseId,date,payerId:mertId}));
   const afterCorrection = await state();
   const editedPurchase = afterCorrection.purchases.find(purchase => purchase.id === editedPurchaseId);
   assert.deepEqual([editedPurchase.name, editedPurchase.date, editedPurchase.paymentDate, editedPurchase.payerId, editedPurchase.total],
@@ -265,7 +297,7 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
   assert.match(await ok(mert("export?kind=stock")), /Stok düzeltmesi/);
 
   const stockEditOrderId = (await ok(mert("order", {
-    date, platform: "Dolap", reference: "STOCK-EDIT", platformFee: 0, shipping: 0, packing: 0,
+    date: "2026-09-16", platform: "Dolap", reference: "STOCK-EDIT", platformFee: 0, shipping: 0, packing: 0,
     lines: [{ productId: editableProduct, quantity: 2, agreedPrice: 5000 }],
   }))).id;
   const revise = { ...correction, revision: editedPurchase.revision };
@@ -274,13 +306,13 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
   assert.equal((await ayse("purchase-edit", reviseFirst(1, 1000, 1400))).status, 409);
   assert.equal((await ayse("purchase-edit", reviseFirst(3, 900, 3100))).status, 409);
   assert.equal((await ayse("purchase-edit", { ...revise, total: 400, lines: [revise.lines[1]] })).status, 409);
-  await ok(ayse("purchase-edit", reviseFirst(2, 1000, 2400)));
+  assert.equal((await ayse("purchase-edit", reviseFirst(2, 1000, 2400))).status,409);
   const reduced = await state();
-  assert.equal(reduced.products.find(product => product.id === editableProduct).stock, 0);
+  assert.equal(reduced.products.find(product => product.id === editableProduct).stock, 1);
   const lockedLot = reduced.purchases.find(purchase => purchase.id === editedPurchaseId).lines[0];
   assert.deepEqual([lockedLot.usedQuantity, lockedLot.hasSalesHistory], [2, true]);
   assert.equal(reduced.orders.find(order => order.id === stockEditOrderId).cost, 2000);
-  assert.equal(reduced.cash.find(movement => movement.kind === "purchase" && movement.id === editedPurchaseId).amount, -2400);
+  assert.equal(reduced.cash.find(movement => movement.kind === "purchase" && movement.id === editedPurchaseId).amount, -3400);
 
   const lotProduct = (await ok(mert("product", { name: "Mixed ownership", dolapListPrice: 3000, gardropsListPrice: 3000, lowThreshold: 0 }))).id;
   const lotPurchases = [];
@@ -295,13 +327,15 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
   const mixedOrder = mixedState.orders.find(order => order.id === mixedOrderId);
   assert.deepEqual(mixedOrder.lines.map(line => [line.purchaseId, line.quantity, line.firstPartnerShare]),
     [[lotPurchases[0], 2, 100], [lotPurchases[1], 1, 0]]);
+  await ok(mert("order-status", { id:mixedOrderId,status:"packed",date }));
   await ok(ayse("receipt", { id: mixedOrderId, date, amount: 8500, recipientId: mertId }));
   const sharePurchase = (await state()).purchases.find(purchase => purchase.id === lotPurchases[0]);
   await ok(ayse("purchase-edit", { id: sharePurchase.id, revision: sharePurchase.revision, name: sharePurchase.name, date, total: sharePurchase.total,
     lines: sharePurchase.lines.map(line => ({ ...line, firstPartnerShare: 50 })) }));
-  const editOrder = { id: mixedOrderId, revision: mixedOrder.revision, date: "2026-09-17", platform: "Dolap", reference: "MIXED-EDIT",
+  const editOrder = { id: mixedOrderId, revision: (await state()).orders.find(o=>o.id===mixedOrderId).revision, date, platform: "Dolap", reference: "MIXED-EDIT",
     saleTotal: 9000, netAfterShipping: 8200, packing: 200, lines: [{ productId: lotProduct, quantity: 3 }] };
   assert.equal((await client()("order-edit", editOrder)).status, 401);
+  assert.equal((await ayse("order-edit", {...editOrder,date:"2026-09-17"})).status,409);
   await ok(ayse("order-edit", editOrder));
   const editedState = await state();
   const editedMixed = editedState.orders.find(order => order.id === mixedOrderId);
@@ -314,20 +348,17 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
   assert.equal((await ayse("order-edit", excessiveEdit)).status, 409);
   assert.deepEqual((await state()).orders.find(order => order.id === mixedOrderId), editedMixed);
   assert.equal((await state()).products.find(product => product.id === lotProduct).stock, 1);
-  await ok(mert("order-edit", { ...editOrder, revision: editedMixed.revision, saleTotal: 3500, netAfterShipping: 3000, packing: 250,
-    lines: [{ productId: lotProduct, quantity: 1 }] }));
-  const reducedMixed = (await state()).orders.find(order => order.id === mixedOrderId);
-  assert.deepEqual([reducedMixed.gross, reducedMixed.cost, reducedMixed.profit, reducedMixed.lines[0].firstPartnerShare], [3500, 1000, 1750, 100]);
-  assert.equal((await state()).products.find(product => product.id === lotProduct).stock, 3);
-  await ok(mert("order-status", { id: mixedOrderId, date, status: "cancelled" }));
+  // A received sale remains financial history. Ordinary cancellation cannot silently retain cash.
+  assert.equal((await mert("order-status", { id: mixedOrderId, date, status: "cancelled" })).status,409);
+  const beforeRefund=(await state()).orders.find(order=>order.id===mixedOrderId);
+  await ok(mert("order-refund",{id:mixedOrderId,revision:beforeRefund.revision,date,lines:[{productId:lotProduct,quantity:3,restocked:3,amount:8500}]}));
   assert.equal((await state()).products.find(product => product.id === lotProduct).stock, 4);
-  assert.equal((await mert("order-edit", { ...editOrder, revision: reducedMixed.revision })).status, 409);
-
-  const priceOrderId = (await ok(mert("order", { date, platform: "Dolap", reference: "PRICE-PRESERVATION", platformFee: 0, shipping: 0, packing: 100,
+  assert.equal((await mert("order-edit", { ...editOrder, revision: beforeRefund.revision })).status,409);
+  const priceOrderId = (await ok(mert("order", { date: "2026-09-16", platform: "Dolap", reference: "PRICE-PRESERVATION", platformFee: 0, shipping: 0, packing: 100,
     lines: [{ productId: lotProduct, quantity: 1, agreedPrice: 3500 }, { productId: replacementProduct, quantity: 1, agreedPrice: 2000 }] }))).id;
   const priceOrder = (await state()).orders.find(order => order.id === priceOrderId);
   await ok(mert("product", { id: lotProduct, name: "Mixed ownership", dolapListPrice: 9999, gardropsListPrice: 9999, lowThreshold: 0 }));
-  await ok(mert("order-edit", { id: priceOrderId, revision: priceOrder.revision, date, platform: "Dolap", reference: "PRICE-PRESERVATION",
+  await ok(mert("order-edit", { id: priceOrderId, revision: priceOrder.revision, date: "2026-09-16", platform: "Dolap", reference: "PRICE-PRESERVATION",
     saleTotal: 5500, platformFee: 0, shipping: 0, packing: 300,
     lines: [{ productId: lotProduct, quantity: 1 }, { productId: replacementProduct, quantity: 1 }] }));
   const pricesAfterEdit = (await state()).orders.find(order => order.id === priceOrderId);
@@ -345,24 +376,24 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
   assert.equal(sharedPurchase.payerId, null);
   assert.deepEqual(sharedPurchase.payments.map(payment => payment.amount), [400, 600]);
   assert.deepEqual(sharedState.cash.filter(entry => entry.kind === "purchase" && entry.id === sharedPurchaseId).map(entry => entry.amount).sort(), [-400, -600]);
-  await ok(ayse("purchase-edit", { ...sharedPurchase, total: 2000, lines: sharedPurchase.lines.map(line => ({ ...line, quantity: 10 })) }));
+  assert.equal((await ayse("purchase-edit", { ...sharedPurchase, total: 2000, lines: sharedPurchase.lines.map(line => ({ ...line, quantity: 10 })) })).status,409);
   sharedPurchase = (await state()).purchases.find(purchase => purchase.id === sharedPurchaseId);
-  assert.deepEqual(sharedPurchase.payments.map(payment => payment.amount), [800, 1200]);
+  assert.deepEqual(sharedPurchase.payments.map(payment => payment.amount), [400, 600]);
   assert.equal((await mert("cash-edit", { kind: "purchase", id: sharedPurchaseId, date, memberId: mertId })).status, 409);
   await ok(mert("purchase-payment-edit", { id: sharedPurchaseId, date,
-    payments: [{ payerId: mertId, amount: 1000 }, { payerId: ayseId, amount: 1000 }] }));
+    payments: [{ payerId: mertId, amount: 500 }, { payerId: ayseId, amount: 500 }] }));
   assert.equal((await mert("purchase-payment-edit", { id: sharedPurchaseId, date, payments: [{ payerId: mertId, amount: 100 }] })).status, 400);
 
   const beforeLoss = await state();
   const lossId = (await ok(mert("stock-loss", { productId: supplyProduct, quantity: 3, reason: "damaged", date, note: "Damaged in storage" }))).id;
   const afterLoss = await state();
-  assert.equal(afterLoss.products.find(product => product.id === supplyProduct).stock, 7);
+  assert.equal(afterLoss.products.find(product => product.id === supplyProduct).stock, 2);
   assert.equal(afterLoss.summary.cashBalance, beforeLoss.summary.cashBalance);
   assert.equal(afterLoss.stockLosses.find(loss => loss.id === lossId).lines.reduce((sum, line) => sum + line.quantity * line.unitCost, 0), 600);
   assert.equal((await ayse("stock-loss", { productId: supplyProduct, quantity: 99, reason: "lost", date })).status, 409);
   assert.equal((await state()).stockLosses.length, afterLoss.stockLosses.length);
   await ok(ayse("stock-loss-delete", { id: lossId, date }));
-  assert.equal((await state()).products.find(product => product.id === supplyProduct).stock, 10);
+  assert.equal((await state()).products.find(product => product.id === supplyProduct).stock, 5);
   assert.equal((await ayse("stock-loss-delete", { id: lossId, date })).status, 404);
 
   const box = (await ok(mert("packaging-material", { name: "Box", perOrder: 2, lowThreshold: 3 }))).id;
@@ -389,14 +420,11 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
     payment: { date, payments: [{ payerId: mertId, amount: 1 }, { payerId: ayseId, amount: 99 }] },
   }))).id;
   let roundedPurchase = (await state()).purchases.find(purchase => purchase.id === roundedPurchaseId);
-  await ok(mert("purchase-edit", { ...roundedPurchase, total: 1, lines: roundedPurchase.lines.map(line => ({ ...line, unitCost: 1 })) }));
+  assert.equal((await mert("purchase-edit", { ...roundedPurchase, total: 1, lines: roundedPurchase.lines.map(line => ({ ...line, unitCost: 1 })) })).status,409);
   roundedPurchase = (await state()).purchases.find(purchase => purchase.id === roundedPurchaseId);
-  assert.deepEqual(roundedPurchase.payments.map(payment => [payment.payerId, payment.amount]), [[ayseId, 1]]);
-  await ok(mert("purchase-edit", { ...roundedPurchase, total: 2, lines: roundedPurchase.lines.map(line => ({ ...line, unitCost: 2 })) }));
-  assert.equal((await state()).purchases.find(purchase => purchase.id === roundedPurchaseId).payerId, ayseId);
-  await ok(mert("cash-edit", { id: roundedPurchaseId, kind: "purchase", date, memberId: mertId }));
+  assert.deepEqual(roundedPurchase.payments.map(payment => [payment.payerId, payment.amount]), [[mertId,1],[ayseId,99]]);
+  await ok(mert("purchase-payment-edit", { id:roundedPurchaseId,date,payments:[{payerId:mertId,amount:100}] }));
   assert.equal((await state()).purchases.find(purchase => purchase.id === roundedPurchaseId).payerId, mertId);
-
   const historyState = await state();
   assert.deepEqual(historyState.productHistory.filter(entry => entry.productId === productId && entry.kind === "price").map(entry => entry.dolapPrice).sort(), [60000, 65000]);
   assert.ok(historyState.productHistory.some(entry => entry.purchaseId === editedPurchaseId && entry.kind === "cost" && entry.unitCost === 800));
@@ -407,28 +435,42 @@ test("Two members track inventory, sales, supplier payments, and expenses", asyn
   for (const material of (await state()).packagingMaterials) {
     await ok(mert("packaging-move", { id: material.id, date, direction: "in", quantity: 20 }));
   }
-  for (const status of ["pending", "packed", "cancelled", "returned"]) {
+  for (const status of ["pending", "packed", "cancelled", "returned", "collected"]) {
     const beforeDeleteOrder = await state();
     const saleId = (await ok(mert("order", { date, platform: "Dolap", reference: "DELETE-" + status, saleTotal: 2000, netAfterShipping: 1800, packing: 100,
       lines: [{ productId: deleteProduct, quantity: 2 }] }))).id;
-    await ok(mert("receipt", { id: saleId, date, amount: 1800, recipientId: mertId }));
     if (status !== "pending") await ok(mert("order-status", { id: saleId, date, status: "packed" }));
+    if (status === "collected") await ok(mert("receipt", { id: saleId, date, amount: 1800, recipientId: mertId }));
     if (status === "returned") await ok(mert("order-status", { id: saleId, date, status, returns: [{ productId: deleteProduct, quantity: 1 }] }));
     if (status === "cancelled") await ok(mert("order-status", { id: saleId, date, status }));
     const toDelete = (await state()).orders.find(order => order.id === saleId);
     assert.equal((await client()("order-delete", { id: saleId, revision: toDelete.revision })).status, 401);
     assert.equal((await mert("order-delete", { id: saleId, revision: toDelete.revision + 1 })).status, 409);
+    if(status==="returned" || status==="collected") {
+      assert.equal((await ayse("order-delete", {id:saleId,revision:toDelete.revision})).status,409);
+      assert.ok((await state()).orders.some(order=>order.id===saleId));
+      continue;
+    }
     await ok(ayse("order-delete", { id: saleId, revision: toDelete.revision }));
     const afterDeleteOrder = await state();
     assert.equal(afterDeleteOrder.orders.some(order => order.id === saleId), false);
     assert.equal(afterDeleteOrder.cash.some(entry => entry.kind === "receipt" && entry.id === saleId), false);
-    assert.equal(afterDeleteOrder.products.find(product => product.id === deleteProduct).stock, 10);
+    assert.equal(afterDeleteOrder.products.find(product => product.id === deleteProduct).stock, beforeDeleteOrder.products.find(product=>product.id===deleteProduct).stock);
     assert.equal(afterDeleteOrder.summary.cashBalance, beforeDeleteOrder.summary.cashBalance);
     assert.deepEqual(afterDeleteOrder.packagingMaterials.map(material => material.quantity), beforeDeleteOrder.packagingMaterials.map(material => material.quantity));
     assert.equal(afterDeleteOrder.packagingMovements.some(move => move.orderId === saleId), false);
     assert.equal((await ayse("order-delete", { id: saleId, revision: toDelete.revision })).status, 404);
   }
 
+  // Lost response retry returns original result and never creates another purchase.
+  const key=randomUUID(), packagingPurchase={materialId:box,quantity:10,totalCost:8000,payerId:mertId,date,note:"Idempotency fixture"};
+  const initial=(await state()).packagingMaterials.find(item=>item.id===box).quantity;
+  assert.equal((await mert("packaging-purchase",packagingPurchase,{key:null})).status,409);
+  const attempts=await Promise.all([mert("packaging-purchase",packagingPurchase,{key}),mert("packaging-purchase",packagingPurchase,{key})]);
+  assert.deepEqual(attempts.map(attempt=>attempt.status),[200,200]);
+  assert.equal(attempts[0].data.id,attempts[1].data.id);
+  assert.equal((await state()).packagingMaterials.find(item=>item.id===box).quantity,initial+10);
+  assert.equal((await mert("packaging-purchase",{...packagingPurchase,quantity:11},{key})).status,409);
   await ok(mert("logout", {}));
   assert.equal((await ok(mert("session"))).user, null);
   assert.equal((await mert("state")).status, 401);

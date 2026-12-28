@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { randomUUID } from "node:crypto";
 import { handleShopRequest, ShopError } from "../lib/shop-api.ts";
 
 test("protects state, mutations, and CSV with individual app sessions", async () => {
@@ -10,6 +11,8 @@ test("protects state, mutations, and CSV with individual app sessions", async ()
     secureCookies: true,
     setupToken: "isolated-test-setup-key-never-use-in-production",
     async rpc(group, { p_action, p_data, p_actor }) {
+      if(group==="idempotency_replay")return {found:false};
+      if(group==="idempotent_write"){group=p_data.group;p_data=p_data.payload;}
       if (group === "write") {
         writes.push({ action: p_action, actorId: p_actor, ...p_data });
         return { ok: true, id: writes.length };
@@ -50,7 +53,7 @@ test("protects state, mutations, and CSV with individual app sessions", async ()
     const url = new URL("/api/" + action, "https://shop.example");
     const request = new Request(url, {
       method: body ? "POST" : "GET",
-      headers: { ...(body && { "Content-Type": "application/json", Origin: origin }), ...(cookie && { Cookie: cookie }) },
+      headers: { ...(body && { "Content-Type": "application/json", Origin: origin, "Idempotency-Key":randomUUID() }), ...(cookie && { Cookie: cookie }) },
       body: body && JSON.stringify(body),
     });
     return handleShopRequest(request, url.pathname.split("/").at(-1), env);
@@ -79,7 +82,7 @@ test("protects state, mutations, and CSV with individual app sessions", async ()
   const expense = { category: "Kutu", date: "2026-11-15", amount: 150, payerId: 1, actorId: 9 };
   assert.equal((await call("expense", { cookie: secondCookie, body: expense })).status, 200);
   assert.equal(writes[0].actorId, 2);
-  const orderStatus = { id: 5, status: "returned", date: "2026-11-15", returns: [{ productId: 2, quantity: 1 }] };
+  const orderStatus = { id: 5, revision:0, status: "returned", date: "2026-11-15", returns: [{ productId: 2, quantity: 1 }] };
   assert.equal((await call("order-status", { cookie: secondCookie, body: orderStatus })).status, 200);
   assert.deepEqual(writes[1].returns, orderStatus.returns);
   const freight = { id: 5, revision: 1, date: "2026-11-15", returnShippingAmount: 5099, returnShippingPayerId: 2, returnShippingShare: 50 };
@@ -131,10 +134,12 @@ test("packaging purchases and explicit per-sale plans validate independently of 
   const writes=[];
   const env={secureCookies:false,async rpc(group,{p_action,p_data}) {
     if(group==="auth"&&p_action==="session") return {user:{id:1}};
+    if(group==="idempotency_replay")return {found:false};
+    if(group==="idempotent_write"){group=p_data.group;p_data=p_data.payload;}
     writes.push({group,p_action,p_data});return {ok:true};
   }};
   const call=(action,body)=>handleShopRequest(new Request("http://shop.test/api/"+action,{method:"POST",
-    headers:{"Content-Type":"application/json",Origin:"http://shop.test",Cookie:"squishy_session="+"a".repeat(43)},
+    headers:{"Content-Type":"application/json",Origin:"http://shop.test",Cookie:"squishy_session="+"a".repeat(43),"Idempotency-Key":randomUUID()},
     body:JSON.stringify(body)}),action,env);
   const p={materialId:1,quantity:8,totalCost:6400,payerId:2,date:"2026-12-01",note:"bulk"};
   assert.equal((await call("packaging-purchase",p)).status,200);
@@ -150,4 +155,68 @@ test("packaging purchases and explicit per-sale plans validate independently of 
   assert.equal((await call("order-by-seller",{...order,packagingSelection:undefined,packing:500,packingPayerId:1})).status,200);
   assert.equal(writes[2].p_data.packagingSelection,undefined);
   assert.equal(writes[2].p_data.packingPayerId,1);
+});
+
+test("financial requests require a UUID, committed retries replay, payload mismatch is rejected", async()=>{
+ const saved=new Map();let writes=0;let replayReads=0;
+ const env={secureCookies:false,async rpc(group,{p_action,p_actor,p_data}){
+   if(group==="auth"&&p_action==="session")return {user:{id:1}};
+   const key=p_actor+":"+p_data.requestId;
+   if(group==="idempotency_replay"){
+     replayReads++;
+     const prior=saved.get(key);
+     if(!prior)return {found:false};
+     if(prior.action!==p_action||prior.hash!==p_data.payloadHash)throw new ShopError(409,"Key mismatch");
+     return {found:true,result:prior.result};
+   }
+   if(group==="idempotent_write"){
+     const prior=saved.get(key);
+     if(prior)return prior.result;
+     assert.equal(p_data.group,"inventory_write");
+     const result={ok:true,id:++writes};
+     saved.set(key,{action:p_action,hash:p_data.payloadHash,result});
+     return result;
+   }
+   throw Error("Unexpected "+group);
+ }};
+ const payload={materialId:1,quantity:5,totalCost:500,payerId:1,date:"2026-12-01",note:"fixture"};
+ const call=(requestId,body=payload,action="packaging-purchase")=>handleShopRequest(new Request("http://shop.test/api/"+action,{method:"POST",
+   headers:{"Content-Type":"application/json",Origin:"http://shop.test",Cookie:"squishy_session="+"a".repeat(43),...(requestId==null?{}:{"Idempotency-Key":requestId})},
+   body:JSON.stringify(body)}),action,env);
+ assert.equal((await call(null)).status,409);
+ assert.equal((await call("bad")).status,400);
+ assert.equal(writes,0);
+ const id=randomUUID();
+ const first=await call(id);assert.equal(first.status,200);
+ const firstResult=await first.json();
+ const retry=await call(id,Object.fromEntries(Object.entries(payload).reverse()));
+ assert.equal(retry.status,200);assert.deepEqual(await retry.json(),firstResult);
+ assert.equal(writes,1);
+ assert.equal((await call(id,{...payload,totalCost:600})).status,409);
+ assert.equal((await call(id,payload,"expense")).status,409);
+ assert.equal(writes,1);assert.ok(replayReads>=4);
+ // A distinct confirmed intent with identical data is permitted.
+ assert.equal((await call(randomUUID())).status,200);
+ assert.equal(writes,2);
+});
+
+test("browser pending intent keys are stable across object ordering and scoped to actor",async()=>{
+ const {pendingRequestId,clearPendingRequest,canonicalJson,requestIdPattern}=await import("../lib/shop-idempotency.ts");
+ const a=await pendingRequestId(1,"order",{platform:"Dolap",lines:[{quantity:1,productId:5}]});
+ const second=await pendingRequestId(1,"order",{lines:[{productId:5,quantity:1}],platform:"Dolap"});
+ assert.equal(a.id,second.id);
+ assert.equal(a.key,second.key);
+ assert.ok(requestIdPattern.test(a.id));
+ assert.equal(canonicalJson({b:2,a:1}),canonicalJson({a:1,b:2}));
+ const other=await pendingRequestId(2,"order",{platform:"Dolap",lines:[{quantity:1,productId:5}]});
+ assert.notEqual(other.id,a.id);
+ assert.notEqual(other.key,a.key);
+ const different=await pendingRequestId(1,"order",{platform:"Dolap",lines:[{quantity:2,productId:5}]});
+ assert.notEqual(different.id,a.id);
+ clearPendingRequest(a.key,a.id);
+ const intentional=await pendingRequestId(1,"order",{platform:"Dolap",lines:[{quantity:1,productId:5}]});
+ assert.notEqual(intentional.id,a.id);
+ clearPendingRequest(intentional.key,intentional.id);
+ clearPendingRequest(other.key,other.id);
+ clearPendingRequest(different.key,different.id);
 });

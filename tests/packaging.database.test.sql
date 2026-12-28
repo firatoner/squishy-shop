@@ -25,7 +25,7 @@ begin
   cash_after_purchase := (public.shop_read('state','{}')->'summary'->>'cashBalance')::bigint;
   assert cash_after_purchase=cash_before-81900,'packaging acquisition must be a single actual cash expense';
 
-  payload := jsonb_build_object('platform','Dolap','date',day,'reference','Pack QA','platformFee',0,'shipping',0,'packing',0,
+  payload := jsonb_build_object('platform','Dolap','date',day,'reference','Pack QA first','platformFee',0,'shipping',0,'packing',0,
     'lines',jsonb_build_array(jsonb_build_object('productId',product,'quantity',1,'agreedPrice',20000)),'sellerId',firat);
   sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('packagingSelection',jsonb_build_array(jsonb_build_object('materialId',box,'quantity',1))))->>'id')::int;
   assert (select quantity from squishy_shop.packaging_materials where id=box)=100,'sale planning cannot consume boxes';
@@ -49,7 +49,7 @@ begin
   assert (entry->>'profit')::bigint=-800,'consumed packaging of cancelled sale becomes loss once';
   assert (public.shop_read('state','{}')->'summary'->>'profit')::bigint=-800,'monthly realized closed packaging loss counted once';
 
-  mix_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('packagingSelection',jsonb_build_array(jsonb_build_object('materialId',mix,'quantity',4))))->>'id')::int;
+  mix_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('reference','Pack QA mixed','packagingSelection',jsonb_build_array(jsonb_build_object('materialId',mix,'quantity',4))))->>'id')::int;
   perform public.shop_write(firat,'order-status',jsonb_build_object('id',mix_sale,'status','packed','date',day));
   state := public.shop_read('state','{}');
   select value into entry from jsonb_array_elements(state->'orders') where (value->>'id')::int=mix_sale;
@@ -57,18 +57,18 @@ begin
   assert (entry->>'packing')::int=1450;
   assert (select quantity from squishy_shop.packaging_materials where id=mix)=1;
   select revision into rev from squishy_shop.orders where id=mix_sale;
-  perform public.shop_order_delete(firat,'order-delete',jsonb_build_object('id',mix_sale,'revision',rev));
+  perform public.shop_order_delete(firat,'order-delete',jsonb_build_object('id',mix_sale,'revision',rev,'correctionReason','Synthetic regression correction'));
   assert not exists(select 1 from squishy_shop.orders where id=mix_sale);
   assert (select quantity from squishy_shop.packaging_materials where id=mix)=5;
   assert (public.shop_read('state','{}')->'packagingPurchases') @> jsonb_build_array(jsonb_build_object('id',lot_one,'remaining',3,'remainingCost',1000),jsonb_build_object('id',lot_two,'remaining',2,'remainingCost',900));
 
-  no_pack := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('packagingSelection','[]'::jsonb))->>'id')::int;
+  no_pack := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('reference','Pack QA empty','packagingSelection','[]'::jsonb))->>'id')::int;
   perform public.shop_write(firat,'order-status',jsonb_build_object('id',no_pack,'status','packed','date',day));
   assert (select quantity from squishy_shop.packaging_materials where id=box)=99,'explicit no-pack must not auto-consume default box';
   select value into entry from jsonb_array_elements(public.shop_read('state','{}')->'orders') where (value->>'id')::int=no_pack;
   assert jsonb_array_length(entry->'packagingAllocations')=0;
 
-  insufficient := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('packagingSelection',jsonb_build_array(jsonb_build_object('materialId',mix,'quantity',6))))->>'id')::int;
+  insufficient := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('reference','Pack QA insufficient','packagingSelection',jsonb_build_array(jsonb_build_object('materialId',mix,'quantity',6))))->>'id')::int;
   begin
     perform public.shop_write(firat,'order-status',jsonb_build_object('id',insufficient,'status','packed','date',day));
     raise exception 'Insufficient stock pack accepted';
@@ -77,7 +77,7 @@ begin
   assert (select quantity from squishy_shop.packaging_materials where id=mix)=5;
 
   perform public.shop_inventory_write(firat,'packaging-move',jsonb_build_object('id',unknown,'direction','in','quantity',2,'date',day));
-  legacy_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('packagingSelection',jsonb_build_array(jsonb_build_object('materialId',unknown,'quantity',1))))->>'id')::int;
+  legacy_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('reference','Pack QA unknown','packagingSelection',jsonb_build_array(jsonb_build_object('materialId',unknown,'quantity',1))))->>'id')::int;
   begin
     perform public.shop_write(firat,'order-status',jsonb_build_object('id',legacy_sale,'status','packed','date',day));
     raise exception 'Unpriced stock used in priced plan';
@@ -89,13 +89,13 @@ begin
   exception when sqlstate 'P0001' then get stacked diagnostics err=pg_exception_detail; assert err='409'; end;
   assert (select quantity from squishy_shop.packaging_materials where id=mix)=5;
   -- An older pending order cannot silently consume priced defaults; explicit edit converts it.
-  converted_sale := (public.shop_write(firat,'order-by-seller',payload)->>'id')::int;
+  converted_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('reference','Pack QA converted'))->>'id')::int;
   begin
     perform public.shop_write(firat,'order-status',jsonb_build_object('id',converted_sale,'status','packed','date',day));
     raise exception 'Old implicit plan consumed priced defaults';
   exception when sqlstate 'P0001' then get stacked diagnostics err=pg_exception_detail; assert err='409'; end;
   select revision into rev from squishy_shop.orders where id=converted_sale;
-  perform public.shop_write(firat,'order-edit',payload||jsonb_build_object('id',converted_sale,'revision',rev,'packagingSelection',jsonb_build_array(jsonb_build_object('materialId',box,'quantity',1))));
+  perform public.shop_write(firat,'order-edit',payload||jsonb_build_object('id',converted_sale,'revision',rev,'reference','Pack QA converted','packagingSelection',jsonb_build_array(jsonb_build_object('materialId',box,'quantity',1))));
   begin
     perform public.shop_write(firat,'receipt',jsonb_build_object('id',converted_sale,'amount',20000,'recipientId',firat,'date',day));
     raise exception 'Receipt accepted without actual packaging snapshot';
@@ -106,7 +106,7 @@ begin
   assert (select quantity from squishy_shop.packaging_materials where id=box)=98,'return after packing cannot restore used packaging';
   select revision into rev from squishy_shop.orders where id=converted_sale;
   begin
-    perform public.shop_order_delete(firat,'order-delete',jsonb_build_object('id',converted_sale,'revision',rev));
+    perform public.shop_order_delete(firat,'order-delete',jsonb_build_object('id',converted_sale,'revision',rev,'correctionReason','Synthetic regression correction'));
     raise exception 'Returned sale with packaging use deleted';
   exception when sqlstate 'P0001' then get stacked diagnostics err=pg_exception_detail; assert err='409'; end;
   assert (select quantity from squishy_shop.packaging_materials where id=box)=98,'protected delete rolled back packaging changes';

@@ -1,9 +1,10 @@
 import { createHash, pbkdf2, randomBytes, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { canonicalJson, idempotencyHeader, requestIdPattern } from "./shop-idempotency.ts";
 import { calculatePartnership } from "./shop-partnership.ts";
 import { prepareTransferAllocation, TransferAllocationError } from "./shop-transfer-integrity.ts";
 
-export type Rpc = <T>(group: "auth" | "write" | "read" | "cash_write" | "partnership_write" | "settings_write" | "stock_write" | "inventory_write" | "order_delete", data: Record<string, unknown>) => Promise<T>;
+export type Rpc = <T>(group: "auth" | "write" | "read" | "cash_write" | "partnership_write" | "settings_write" | "stock_write" | "inventory_write" | "order_delete" | "idempotent_write" | "idempotency_replay", data: Record<string, unknown>) => Promise<T>;
 type Environment = { rpc: Rpc; setupToken?: string; secureCookies: boolean };
 type Input = Record<string, unknown>;
 type User = { id: number; name: string; username: string };
@@ -97,6 +98,11 @@ function parsePhoto(value: string) {
 
 const partnerShare = (value: unknown) => integer(value, "Ortaklık payı", 0, 100);
 
+function correctionReason(value: unknown) {
+  const reason = strings(value, "Mali düzeltme nedeni", 500);
+  if (reason.trim().length < 3) fail("Mali düzeltmenin nedenini açıkça yazın.");
+  return reason.trim();
+}
 function returnShippingFields(input: Input) {
   if (input.returnShippingAmount === undefined) return {};
   const returnShippingAmount = money(input.returnShippingAmount, "Ek iade/iptal kargosu");
@@ -177,7 +183,9 @@ function mutation(action: string, input: Input) {
     }
     case "purchase-payment":
     case "purchase-payment-edit":
-      return { id: id(input.id), ...purchasePayment(input) };
+      return { id: id(input.id), revision:integer(input.revision,"Kayıt sürümü",0,2_147_483_647), ...purchasePayment(input),
+        ...(action === "purchase-payment-edit" ? { correctionReason: correctionReason(input.correctionReason),
+          expectedPayments: list(input.expectedPayments, payment => ({payerId:id(payment.payerId), amount:money(payment.amount,"Eski ödeme",1), date:date(payment.date)}),0).sort((a,b)=>a.payerId-b.payerId) } : {}) };
     case "stock-loss": {
       if (input.reason !== "damaged" && input.reason !== "lost") fail("Hasarlı veya kayıp seçin.");
       return { productId: id(input.productId), quantity: quantity(input.quantity), reason: input.reason,
@@ -226,6 +234,7 @@ function mutation(action: string, input: Input) {
         packagingSelection, packingPayerId: packagingSelection !== undefined ? null : payer(input.packingPayerId, packing), reference: strings(input.reference, "Sipariş numarası", 120, false), lines, saleTotal, netAfterShipping,
         id: action === "order-edit" ? id(input.id) : undefined,
         revision: action === "order-edit" ? integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647) : undefined,
+        correctionReason: action === "order-edit" && input.correctionReason !== undefined ? correctionReason(input.correctionReason) : undefined,
         platformFee: netAfterShipping === undefined ? money(input.platformFee, "Platform kesintisi") : 0,
         shipping, packing };
     }
@@ -235,7 +244,7 @@ function mutation(action: string, input: Input) {
       if (input.sellable !== undefined && typeof input.sellable !== "boolean") fail("İade stok seçimi geçersiz.");
       const returns = input.returns === undefined ? undefined :
         uniqueProducts(list(input.returns, (line) => ({ productId: id(line.productId), quantity: quantity(line.quantity) }), 0));
-      return { id: id(input.id), status, date: date(input.date), sellable: input.sellable, returns, ...(status !== "packed" ? returnShippingFields(input) : {}) };
+      return { id: id(input.id), revision:integer(input.revision,"Kayıt sürümü",0,2_147_483_647), status, date: date(input.date), sellable: input.sellable, returns, ...(status !== "packed" ? returnShippingFields(input) : {}) };
     }
     case "order-refund": {
       const lines = uniqueProducts(list(input.lines, line => {
@@ -253,9 +262,9 @@ function mutation(action: string, input: Input) {
     case "minimum-profit":
       return { amount: money(input.amount, "Asgari kâr") };
     case "order-delete":
-      return { id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647) };
+      return { id: id(input.id), revision: integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647), correctionReason: correctionReason(input.correctionReason) };
     case "receipt":
-      return { id: id(input.id), date: date(input.date), amount: money(input.amount, "Gelen tutar", 1), recipientId: id(input.recipientId) };
+      return { id: id(input.id), revision:integer(input.revision,"Kayıt sürümü",0,2_147_483_647), date: date(input.date), amount: money(input.amount, "Gelen tutar", 1), recipientId: id(input.recipientId) };
     case "order-share":
       return { id: id(input.id), productId: id(input.productId), lotId: input.lotId === undefined ? undefined : id(input.lotId),
         firstPartnerShare: partnerShare(input.firstPartnerShare) };
@@ -278,8 +287,16 @@ function mutation(action: string, input: Input) {
       if ([allocations,expectedAllocations].some(links=>new Set(links.map(l=>l.orderId)).size!==links.length)) fail("Tekrarlanan satış.");
       return { id: id(input.id), allocations, expectedAllocations };
     }
-    case "partner-transfer-delete":
-      return { id: id(input.id) };
+    case "partner-transfer-delete": {
+      const snapshot = object(input.expectedTransfer);
+      if (typeof snapshot.note !== "string" || snapshot.note.length > 500) fail("Eski transfer notu geçersiz.");
+      const expectedAllocations = list(input.expectedAllocations, line => ({ orderId: id(line.orderId), amount: money(line.amount, "Eşleştirme", 1) }), 0)
+        .sort((a, b) => a.orderId - b.orderId);
+      return { id: id(input.id), correctionReason: correctionReason(input.correctionReason),
+        expectedTransfer: { senderId: id(snapshot.senderId), recipientId: id(snapshot.recipientId), date: date(snapshot.date),
+          amount: money(snapshot.amount, "Transfer tutarı", 1), note: snapshot.note },
+        expectedAllocations };
+    }
     case "undo":
       return { auditId: id(input.auditId) };
     case "catalog-settings":
@@ -298,7 +315,13 @@ function mutation(action: string, input: Input) {
     case "cash-delete": {
       const kind = input.kind;
       if (kind !== "purchase" && kind !== "receipt" && kind !== "expense") fail("Kasa işlemi türü geçersiz.");
-      const entry = { id: id(input.id), kind };
+      const expected = object(input.expectedCash);
+      const expectedCash = { amount: integer(expected.amount, "Eski kayıt tutarı", -100_000_000, 100_000_000), date: date(expected.date), memberId: id(expected.memberId) };
+      if (kind === "receipt" ? expectedCash.amount <= 0 : expectedCash.amount >= 0) fail("Eski kasa kaydı geçersiz.");
+      const entry = { id: id(input.id), kind, expectedCash, correctionReason: correctionReason(input.correctionReason),
+        revision: kind !== "expense" ? integer(input.revision, "Kayıt sürümü", 0, 2_147_483_647) : undefined,
+        expectedPayments: kind === "purchase" ? list(input.expectedPayments, payment => ({payerId:id(payment.payerId), amount:money(payment.amount,"Eski ödeme",1), date:date(payment.date)}),0)
+          .sort((a,b)=>a.payerId-b.payerId) : undefined };
       if (action === "cash-delete") return entry;
       const details = { ...entry, date: date(input.date), memberId: id(input.memberId) };
       if (kind === "expense") return { ...details, ...expenseFields(input) };
@@ -343,6 +366,44 @@ async function body(request: Request) {
 
 const expiry = () => Math.floor(Date.now() / 1_000) + SESSION_AGE;
 
+type AuthRpc = <T>(p_action: string, p_data: Input) => Promise<T>;
+type Credentials = User & { salt: string; passwordHash: string };
+
+async function limitAuthentication(rpc: AuthRpc, request: Request, name: string, operation: "login" | "password-change" = "login") {
+  const address = request.headers.get("x-vercel-forwarded-for")?.split(",")[0].trim() || "local";
+  const keys = [
+    { key: hash(`auth-v2:${operation}:ip:${address}`), maximum: 60 },
+    { key: hash(`auth-v2:${operation}:pair:${name}:${address}`), maximum: 10 },
+    { key: hash(`auth-v2:${operation}:account:${name}`), maximum: 40 },
+  ];
+  for (const { key, maximum } of keys) {
+    const limit = await rpc<{ allowed: boolean }>("limit", { key, maximum, rolling: true, window: Math.floor(Date.now() / 900_000) });
+    if (!limit.allowed) throw new ShopError(429, "Çok fazla deneme. 15 dakika sonra yeniden deneyin.");
+  }
+  return keys.slice(1).map(entry => entry.key);
+}
+
+async function changePassword(input: Input, request: Request, env: Environment, user: User, oldTokenHash: string) {
+  const rpc: AuthRpc = (p_action, p_data) => env.rpc("auth", { p_action, p_data });
+  const current = password(input.currentPassword, false);
+  const next = password(input.newPassword, true);
+  if (current === next) fail("Yeni şifre mevcut şifreden farklı olmalı.");
+  const keys = await limitAuthentication(rpc, request, user.username, "password-change");
+  const account = await rpc<Credentials | null>("credentials", { username: user.username });
+  const calculated = await passwordHash(current, account?.salt ?? "0".repeat(32));
+  if (!account || account.id !== user.id || !timingSafeEqual(Buffer.from(calculated, "hex"), Buffer.from(account.passwordHash, "hex"))) {
+    throw new ShopError(400, "Mevcut şifre hatalı.");
+  }
+  const salt = randomBytes(16).toString("hex");
+  const token = randomBytes(32).toString("base64url");
+  const updated = await rpc<{ changed: boolean }>("password-change", {
+    oldTokenHash, expectedPasswordHash: account.passwordHash, salt, passwordHash: await passwordHash(next, salt),
+    tokenHash: hash(token), expiresAt: expiry(),
+  });
+  if (!updated.changed) throw new ShopError(409, "Oturum değişti. Yeniden giriş yapıp deneyin.");
+  for (const key of keys) await rpc("clear-limit", { key }).catch(() => {});
+  return json({ ok: true }, 200, cookie(env, token, SESSION_AGE));
+}
 async function authenticate(action: string, input: Input, request: Request, env: Environment) {
   const rpc = <T>(p_action: string, p_data: Input) => env.rpc<T>("auth", { p_action, p_data });
   const token = randomBytes(32).toString("base64url");
@@ -367,18 +428,14 @@ async function authenticate(action: string, input: Input, request: Request, env:
   } else {
     const name = username(input.username);
     const secret = password(input.password, false);
-    const window = Math.floor(Date.now() / (15 * 60 * 1_000));
-    const address = request.headers.get("x-vercel-forwarded-for")?.split(",")[0].trim() || "local";
-    const key = hash(`login:${name}:${address}`);
-    const limit = await rpc<{ allowed: boolean }>("limit", { key, window, maximum: 10 });
-    if (!limit.allowed) throw new ShopError(429, "Çok fazla giriş denemesi. 15 dakika sonra yeniden deneyin.");
-    const account = await rpc<(User & { salt: string; passwordHash: string }) | null>("credentials", { username: name });
+    const keys = await limitAuthentication(rpc, request, name);
+    const account = await rpc<Credentials | null>("credentials", { username: name });
     const calculated = await passwordHash(secret, account?.salt ?? "0".repeat(32));
     if (!account || !timingSafeEqual(Buffer.from(calculated, "hex"), Buffer.from(account.passwordHash, "hex"))) {
       throw new ShopError(401, "Kullanıcı adı veya şifre hatalı.");
     }
-    user = await rpc<User>("login", { id: account.id, tokenHash, expiresAt: expiry() });
-    await rpc("clear-limit", { key });
+    user = await rpc<User>("login", { id: account.id, expectedPasswordHash: account.passwordHash, tokenHash, expiresAt: expiry() });
+    for (const key of keys) await rpc("clear-limit", { key }).catch(() => {});
   }
   return json({ ok: true, user }, 200, cookie(env, token, SESSION_AGE));
 }
@@ -500,6 +557,14 @@ export async function handleShopRequest(request: Request, action: string, env: E
 
     const session = await auth<{ user: User | null }>("session", { tokenHash });
     if (!session.user) throw new ShopError(401, "Oturum açmanız gerekiyor.");
+    if (method === "POST" && action === "password-change") {
+      return await changePassword(await body(request), request, env, session.user, tokenHash);
+    }
+    if (method === "POST" && action === "logout-all") {
+      await body(request);
+      await auth("logout-all", { tokenHash });
+      return json({ ok: true }, 200, cookie(env, "", 0));
+    }
 
     if (method === "GET") {
       if (action === "state") return json(await read("state", {}));
@@ -515,11 +580,28 @@ export async function handleShopRequest(request: Request, action: string, env: E
       }
     }
     if (method === "POST") {
-      let p_data: Input = mutation(action, await body(request));
+      const rawInput = await body(request);
+      const requestId = request.headers.get(idempotencyHeader);
+      if (requestId===null) throw new ShopError(409,"Yeni güvenli kayıt sürümü yayınlandı. Sayfayı yenileyip (F5) tekrar deneyin.");
+      if (!requestIdPattern.test(requestId)) fail("İşlem anahtarı geçersiz.");
+      const intent = {requestId,payloadHash:hash(canonicalJson(rawInput))};
+      const replay = async () => env.rpc<{found:boolean;result?:unknown}>("idempotency_replay",{p_actor:session.user!.id,p_action:action,p_data:intent});
+      // Resolve an already committed request before any revision or financial
+      // snapshot validation (particularly partner-transfer allocation).
+      const existing = await replay();
+      if (existing.found) return json(existing.result);
+      let p_data: Input = mutation(action, rawInput);
       if (action === "partner-transfer-allocate" || (action === "partner-transfer" && Array.isArray(p_data.allocations) && p_data.allocations.length)) {
         const state = await read<Parameters<typeof calculatePartnership>[0]>("state", {});
         try { p_data = {...p_data,...prepareTransferAllocation(state,p_data as Parameters<typeof prepareTransferAllocation>[1])}; }
-        catch (error) { if (error instanceof TransferAllocationError) throw new ShopError(409,error.message); throw error; }
+        catch (error) {
+          // A duplicate concurrent request may have committed after the first
+          // replay lookup but before rebuilding a transfer proof.
+          const completed = await replay();
+          if (completed.found) return json(completed.result);
+          if (error instanceof TransferAllocationError) throw new ShopError(409,error.message);
+          throw error;
+        }
       }
       const group = action === "cash-edit" || action === "cash-delete" ? "cash_write"
         : action === "order-share" || action === "partner-transfer" || action === "partner-transfer-delete" || action === "partner-transfer-allocate" ? "partnership_write"
@@ -528,7 +610,7 @@ export async function handleShopRequest(request: Request, action: string, env: E
         : ["purchase-payment", "purchase-payment-edit", "stock-loss", "stock-loss-delete", "packaging-material", "packaging-move", "packaging-purchase"].includes(action) ? "inventory_write"
         : action === "order-delete" ? "order_delete"
         : "write";
-      return json(await env.rpc(group, { p_action: action, p_actor: session.user.id, p_data }));
+      return json(await env.rpc("idempotent_write",{p_actor:session.user.id,p_action:action,p_data:{...intent,group,payload:p_data}}));
     }
     throw new ShopError(404, "İşlem bulunamadı.");
   } catch (error) {

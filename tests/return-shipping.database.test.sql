@@ -11,10 +11,10 @@ begin
   product := (public.shop_write(firat,'product','{"name":"Shared","dolapListPrice":60000,"gardropsListPrice":60000,"lowThreshold":0}')->>'id')::int;
   perform public.shop_write(firat,'purchase-by-owner',jsonb_build_object('name','Shared stock','date',day,'total',60000,'openingPayerId',firat,
     'lines',jsonb_build_array(jsonb_build_object('productId',product,'quantity',6,'unitCost',10000,'firstPartnerShare',50,'ownerId',null))));
-  payload := jsonb_build_object('platform','Dolap','date',day,'reference','QA','netAfterShipping',19000,'platformFee',0,'shipping',0,'packing',0,
+  payload := jsonb_build_object('platform','Dolap','date',day,'reference','QA-return-Mert','netAfterShipping',19000,'platformFee',0,'shipping',0,'packing',0,
     'lines',jsonb_build_array(jsonb_build_object('productId',product,'quantity',1,'agreedPrice',20000)));
   sale_m := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('sellerId',mert))->>'id')::int;
-  sale_f := (public.shop_write(mert,'order-by-seller',payload||jsonb_build_object('sellerId',firat))->>'id')::int;
+  sale_f := (public.shop_write(mert,'order-by-seller',payload||jsonb_build_object('sellerId',firat,'reference','QA-return-Firat'))->>'id')::int;
   previous_cash := (public.shop_read('state','{}')->'summary'->>'cashBalance')::bigint;
   -- Shared item sold by Mert, but Fırat paid: seller responsibility defaults Mert.
   perform public.shop_write(firat,'order-status',jsonb_build_object('id',sale_m,'date',day,'status','cancelled','returnShippingAmount',5099,'returnShippingPayerId',firat));
@@ -42,7 +42,7 @@ begin
   assert (snapshot->>'profit')::int=-5600;
 
   -- A partial refund adds a fee; neither original order.shipping nor refund is replaced.
-  partial_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('sellerId',mert,'netAfterShipping',38000,
+  partial_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('sellerId',mert,'reference','QA-return-partial','netAfterShipping',38000,
     'lines',jsonb_build_array(jsonb_build_object('productId',product,'quantity',2,'agreedPrice',20000))))->>'id')::int;
   perform public.shop_write(firat,'order-status',jsonb_build_object('id',partial_sale,'date',day,'status','packed'));
   perform public.shop_write(firat,'receipt',jsonb_build_object('id',partial_sale,'date',day,'recipientId',mert,'amount',38000));

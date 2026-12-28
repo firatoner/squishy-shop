@@ -22,14 +22,14 @@ begin
   lot_key := (first_lot->>'lotId')::integer;
   assert (first_lot->>'ownerId')::integer=firat and (first_lot->>'firstPartnerShare')::integer=35;
 
-  payload := jsonb_build_object('platform','Dolap','date','2026-12-09','reference','QA','platformFee',4000,'shipping',0,'packing',1000,
+  payload := jsonb_build_object('platform','Dolap','date','2026-12-09','reference','QA-first','platformFee',4000,'shipping',0,'packing',1000,
     'lines',jsonb_build_array(
       jsonb_build_object('productId',owner_product,'quantity',1,'agreedPrice',55000),
       jsonb_build_object('productId',second_product,'quantity',1,'agreedPrice',55000),
       jsonb_build_object('productId',shared_product,'quantity',1,'agreedPrice',55000)));
   -- The person recording the sale isn't necessarily the seller.
   sale_id := (public.shop_write(mert,'order-by-seller',payload||jsonb_build_object('sellerId',firat))->>'id')::integer;
-  other_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('sellerId',mert))->>'id')::integer;
+  other_sale := (public.shop_write(firat,'order-by-seller',payload||jsonb_build_object('sellerId',mert,'reference','QA-second'))->>'id')::integer;
   select value into sale from jsonb_array_elements(public.shop_read('state','{}')->'orders') where (value->>'id')::int=sale_id;
   assert (sale->>'sellerId')::int=firat and (sale->>'actorId')::int=mert;
   assert (sale->'lines'->0->>'firstPartnerShare')::int=100;
@@ -41,8 +41,8 @@ begin
   assert (sale->'lines'->1->>'firstPartnerShare')::int=0;
   assert (sale->'lines'->2->>'firstPartnerShare')::int=35;
 
-  owner_mode_sale := (public.shop_write(mert,'order-by-seller-owner-profit',payload||jsonb_build_object('sellerId',firat))->>'id')::integer;
-  perform public.shop_write(mert,'order-edit',payload||jsonb_build_object('id',owner_mode_sale,'revision',0));
+  owner_mode_sale := (public.shop_write(mert,'order-by-seller-owner-profit',payload||jsonb_build_object('sellerId',firat,'reference','QA-owner-mode'))->>'id')::integer;
+  perform public.shop_write(mert,'order-edit',payload||jsonb_build_object('id',owner_mode_sale,'revision',0,'reference','QA-owner-mode'));
   select value into sale from jsonb_array_elements(public.shop_read('state','{}')->'orders') where (value->>'id')::int=owner_mode_sale;
   assert (sale->>'sellerId')::int=firat and (sale->>'otherOwnerGetsProfit')::boolean;
   assert (sale->'lines'->0->>'firstPartnerShare')::int=100;

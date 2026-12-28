@@ -56,7 +56,7 @@ begin
   assert squishy_shop.lot_available_on(lot_key,'2026-12-11')=1;
   assert squishy_shop.lot_minimum_available_onward(lot_key,'2026-12-11')=0;
   begin
-    perform public.shop_write(first_member,'order-by-seller',payload || '{"date":"2026-12-11"}');
+    perform public.shop_write(first_member,'order-by-seller',payload || '{"date":"2026-12-11","reference":"QA backdated order"}');
     raise exception 'Backdated sale relied on future return';
   exception when sqlstate 'P0001' then
     get stacked diagnostics error_status=pg_exception_detail; assert error_status='409';
@@ -74,7 +74,7 @@ begin
     get stacked diagnostics error_status=pg_exception_detail; assert error_status='409';
   end;
   begin
-    perform public.shop_order_delete(first_member,'order-delete',jsonb_build_object('id',sale_key,'revision',revision+1));
+    perform public.shop_order_delete(first_member,'order-delete',jsonb_build_object('id',sale_key,'revision',revision+1,'correctionReason','Synthetic regression correction'));
     raise exception 'Refunded order was deleted';
   exception when sqlstate 'P0001' then
     get stacked diagnostics error_status=pg_exception_detail; assert error_status='409';
@@ -83,9 +83,9 @@ begin
   assert exists(select 1 from squishy_shop.cash where kind='receipt' and entity_id=sale_key);
   assert (select remaining from squishy_shop.lots where id=lot_key)=1;
 
-  sale_key := (public.shop_write(first_member,'order-by-seller',payload || '{"date":"2026-12-15"}')->>'id')::int;
+  sale_key := (public.shop_write(first_member,'order-by-seller',payload || '{"date":"2026-12-15","reference":"QA after refund"}')->>'id')::int;
   assert (select remaining from squishy_shop.lots where id=lot_key)=0;
-  perform public.shop_order_delete(first_member,'order-delete',jsonb_build_object('id',sale_key,'revision',0));
+  perform public.shop_order_delete(first_member,'order-delete',jsonb_build_object('id',sale_key,'revision',0,'correctionReason','Synthetic regression correction'));
   assert (select remaining from squishy_shop.lots where id=lot_key)=1;
 end
 $test$;

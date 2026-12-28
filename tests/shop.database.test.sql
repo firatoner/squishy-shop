@@ -183,7 +183,7 @@ begin
   assert (result->'summary'->>'cashBalance')::bigint = balance-1000;
 
   begin
-    perform public.shop_write(actor,'order',payload);
+    perform public.shop_write(actor,'order',payload||'{"reference":"QA-planning-conflict"}');
     raise exception 'Explicit lot silently fell back to older stock';
   exception when sqlstate 'P0001' then
     get stacked diagnostics error_status = pg_exception_detail;
@@ -264,7 +264,7 @@ begin
   perform public.shop_write(actor,'minimum-profit','{"amount":1500}');
   assert (public.shop_read('state','{}')->'settings'->>'minimumSaleProfit')::integer=1500;
   begin
-    perform public.shop_order_delete(actor,'order-delete',jsonb_build_object('id',sale,'revision',revision+1));
+    perform public.shop_order_delete(actor,'order-delete',jsonb_build_object('id',sale,'revision',revision+1,'correctionReason','Synthetic regression correction'));
     raise exception 'Settled and refunded sale was deleted';
   exception when sqlstate 'P0001' then
     get stacked diagnostics error_status = pg_exception_detail;

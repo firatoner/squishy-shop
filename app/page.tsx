@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Activity, Archive, BarChart3, Boxes, Coins, CalendarDays, Check, Download, Heart, House, LogOut, Plus, Receipt, Settings, ShoppingBag, Sparkles, Users, Wallet, X } from "lucide-react";
 import { estimateQuote } from "@/lib/shop-quote";
+import { pendingRequestId, clearPendingRequest, idempotencyHeader } from "@/lib/shop-idempotency";
 import { estimatePackagingRecipe, packagingDefaults, packagingMaterialKind } from "@/lib/shop-packaging";
 import { StockValuePage } from "./stock-value";
+import AccountSecurity from "./account-security";
 import { SmartPricingPage } from "./smart-pricing";
 import { CollectionsCenter } from "./collections-center";
 import { SupplyPlanPage } from "./supply-plan";
@@ -51,9 +53,11 @@ type CashKind = "purchase" | "receipt" | "expense" | "sale-cost" | "refund" | "p
 type CashEntry = { kind: CashKind; id: number; date: string; amount: number; description: string };
 type Cash = CashEntry & { memberId: number; actorId: number };
 type Audit = { id: number; action: string; entityId: number; actorId: number; createdAt: string; businessDate: string | null; status: OrderStatus | null };
+type FinancialCorrection = { id: number; action: string; entityType: string; entityId: number; actorId: number; reason: string; before: unknown; after: unknown; createdAt: string };
 type Shop = {
   users: Member[]; products: Product[]; purchases: Purchase[]; orders: Order[]; expenses: Expense[]; stock: Stock[]; cash: Cash[]; audit: Audit[];
   partnerTransfers: PartnerTransfer[];
+  financialCorrections?: FinancialCorrection[];
   catalogKey?: string | null;
   wholesalePrices?: WholesalePrice[];
   settings: { defaultPacking: number; minimumSaleProfit?: number; dynamicPacking?: number | null };
@@ -79,8 +83,8 @@ type Editor =
   | { type: "catalog-settings" }
   | { type: "undo"; audit: Audit }
   | { type: "expense"; expense?: Expense }
-  | { type: "cash-payment-edit"; payment: Cash }
-  | { type: "cash-delete"; entry: CashEntry }
+  | { type: "cash-payment-edit"; payment: Cash; order?: Order; purchase?: Purchase }
+  | { type: "cash-delete"; entry: Cash; order?: Order; purchase?: Purchase }
   | { type: "purchase-payment"; purchase: Purchase }
   | { type: "purchase-edit"; purchase: Purchase }
   | { type: "receipt" | "order-detail" | "order-edit" | "order-delete"; order: Order }
@@ -129,8 +133,7 @@ const stockLabel: Record<string, string> = {
 };
 const expenseCategories = ["Ambalaj", "Kargo", "Malzeme", "Pazarlama", "Diğer"];
 const undoLabels: Record<string, string> = {
-  order: "Yeni satış", purchase: "Yeni stok girişi", expense: "Yeni gider", receipt: "Yeni tahsilat",
-  "purchase-payment": "Stok ödemesi", "stock-loss": "Hasar veya kayıp kaydı", "partner-transfer": "Ortaklar arası transfer",
+  order: "Yeni tahsil edilmemiş satış", "stock-loss": "Hasar veya kayıp kaydı",
 };
 const cashLabels: Record<CashKind, string> = { purchase: "Stok ödemesi", receipt: "Tahsilat", expense: "Gider", "sale-cost": "Satış masrafı", refund: "Satış iadesi", "packaging-purchase": "Ambar alış ödemesi" };
 const defaultPacking = (shop: Shop) => shop.settings?.defaultPacking ?? 1000;
@@ -165,12 +168,29 @@ function dateLabel(value: string, monthOnly = false) {
 }
 function field(data: FormData, name: string) { return String(data.get(name) ?? ""); }
 
-async function api<T>(action: string, body?: unknown): Promise<T> {
-  const result = await fetch("/api/" + action, body === undefined
-    ? { cache: "no-store" }
-    : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+async function api<T>(action: string, body?: unknown, actorId?:number): Promise<T> {
+  const intent = body!==undefined && actorId!=null ? await pendingRequestId(actorId,action,body) : null;
+  let result:Response;
+  try {
+    result=await fetch("/api/" + action, body === undefined
+      ? {cache:"no-store"}
+      : {method:"POST",headers:{"Content-Type":"application/json",...(intent?{[idempotencyHeader]:intent.id}:{})},body:JSON.stringify(body)});
+  } catch (error) {
+    if(intent)throw new Error("İşlemin sonucu henüz doğrulanamadı. Formu değiştirmeden aynı kaydı tekrar deneyin; işlem anahtarı korunuyor.");
+    throw error;
+  }
   const payload = await result.json().catch(() => null);
-  if (!result.ok) throw Object.assign(new Error(payload?.error || "İşlem tamamlanamadı. Yeniden deneyin."), { status: result.status });
+  if(!result.ok) {
+    if(intent && result.status>=400 && result.status<500 && ![401,403,408,429].includes(result.status))clearPendingRequest(intent.key,intent.id);
+    const message=intent&&result.status>=500
+      ?"İşlem sonucu henüz doğrulanamadı. Formu değiştirmeden tekrar deneyin; ikinci kayıt oluşturulmaz."
+      :payload?.error || "İşlem tamamlanamadı. Yeniden deneyin.";
+    throw Object.assign(new Error(message),{status:result.status});
+  }
+  if(intent){
+    if(payload===null)throw new Error("İşlem yanıtı doğrulanamadı. Formu değiştirmeden tekrar deneyin.");
+    clearPendingRequest(intent.key,intent.id);
+  }
   return payload as T;
 }
 function isUnauthorized(error: unknown) {
@@ -225,9 +245,10 @@ function OrderActions({ order, open, compact = false, linked = false }: { order:
   if (linked) return <div className="actions"><span className="pill warning">Transferle eşleşmiş</span><button onClick={() => open({ type: "order-detail", order })}>Detay</button></div>;
   return <div className="actions">
     {order.status === "pending" && <button className="primary" onClick={() => open({ type: "order-status", order, status: "packed" })}>Paketlendi</button>}
-    {!compact && active && order.receiptDate === null && <button onClick={() => open({ type: "receipt", order })}>Tahsilat gir</button>}
+    {!compact && order.status === "packed" && order.receiptDate === null && <button onClick={() => open({ type: "receipt", order })}>Tahsilat gir</button>}
+    {!compact && order.status === "pending" && order.receiptDate === null && <span className="subtle">Tahsilat için önce paketle</span>}
     {!compact && active && !order.refunds?.length && <button onClick={() => open({ type: "order-edit", order })}>Düzenle</button>}
-    {!compact && active && !order.refunds?.length && <button className="danger" onClick={() => open({ type: "order-status", order, status: "cancelled" })}>İptal et</button>}
+    {!compact && active && order.receiptDate == null && !order.refunds?.length && <button className="danger" onClick={() => open({ type: "order-status", order, status: "cancelled" })}>İptal et</button>}
     {!compact && order.status === "packed" && <button className="danger" onClick={() => open({ type: "order-refund", order })}>İade kaydet</button>}
     <button onClick={() => open({ type: "order-detail", order })}>Detay</button>
     {!compact && (protectedSale(order) ? <span className="pill">Muhasebe geçmişi korunuyor</span> : <button className="danger" onClick={() => open({ type: "order-delete", order })}>Sil</button>)}
@@ -286,7 +307,7 @@ function Dashboard({ data, open }: { data: Shop; open: (editor: Editor) => void 
       </div>
       <div className="stack">
         <Panel title="Bekleyen tahsilatlar" meta={<span className="pill">{receivables.length} sipariş</span>}>
-          {receivables.length ? <div className="list">{receivables.map(order => <div className="row" key={order.id}><div><h3>{order.platform} · {order.reference || "#" + order.id}</h3><p className="subtle">{order.netAfterShipping == null || order.shippingPayerId != null ? "Beklenen" : "Kargo ve kesinti sonrası net"} {money(order.expectedReceipt)}</p></div><div className="actions"><button onClick={() => open({ type: "receipt", order })}>Tahsilat gir</button></div></div>)}</div> : <Empty>Bekleyen tahsilat yok.</Empty>}
+          {receivables.length ? <div className="list">{receivables.map(order => <div className="row" key={order.id}><div><h3>{order.platform} · {order.reference || "#" + order.id}</h3><p className="subtle">{order.netAfterShipping == null || order.shippingPayerId != null ? "Beklenen" : "Kargo ve kesinti sonrası net"} {money(order.expectedReceipt)}</p></div><div className="actions">{order.status === "packed" ? <button onClick={() => open({ type: "receipt", order })}>Tahsilat gir</button> : <><span className="subtle">Tahsilat için önce paketle</span><button onClick={() => open({ type: "order-status", order, status: "packed" })}>Paketlendi</button></>}</div></div>)}</div> : <Empty>Bekleyen tahsilat yok.</Empty>}
         </Panel>
         <Panel title="Ödenecek stok alımları" meta={<span className="pill">{bills.length} alım</span>}>
           {bills.length ? <div className="list">{bills.map(purchase => <div className="row" key={purchase.id}><div><h3>{purchase.name}</h3><p className="subtle">{money(purchase.total)}</p></div><div className="actions"><button onClick={() => open({ type: "purchase-payment", purchase })}>Ödeme gir</button></div></div>)}</div> : <Empty>Ödeme bekleyen stok alımı yok.</Empty>}
@@ -377,12 +398,12 @@ function StockPage({ data, open }: { data: Shop; open: (editor: Editor) => void 
 }
 function CashPage({ data, open }: { data: Shop; open: (editor: Editor) => void }) {
   const expenses = new Map(data.expenses.map(expense => [expense.id, expense]));
-  const actions = (entry: CashEntry, edit: Editor) => <div className="actions">
-    <button onClick={() => open(edit)}>Düzenle</button>
-    <button className="danger" onClick={() => open({ type: "cash-delete", entry })}>Sil</button>
+  const actions = (entry: Cash, edit: Editor, order?: Order, purchase?: Purchase) => <div className="actions">
+    <button onClick={() => open(edit)}>Düzelt</button>
+    {(!purchase || purchase.payments.length <= 1) && <button className="danger" onClick={() => open({ type: "cash-delete", entry, order, purchase })}>Hatalı kayıt</button>}
   </div>;
   const expenseActions = (expense: Expense) => actions(
-    { kind: "expense", id: expense.id, date: expense.date, amount: expense.amount, description: expense.category },
+    { kind: "expense", id: expense.id, date: expense.date, amount: -expense.amount, description: expense.category, memberId: expense.payerId, actorId: expense.actorId },
     { type: "expense", expense },
   );
   return <>
@@ -393,11 +414,11 @@ function CashPage({ data, open }: { data: Shop; open: (editor: Editor) => void }
           const expense = expenses.get(item.id);
           const purchase = data.purchases.find(purchase => item.kind === "purchase" && purchase.id === item.id);
           const sale = (item.kind === "sale-cost" || item.kind === "refund") ? data.orders.find(order => order.id === item.id) : undefined;
-          const receiptWithRefund = item.kind === "receipt" ? data.orders.find(order => order.id === item.id && (order.refunds?.some(refund => refund.amount > 0) || linkedTransfers(data, order.id).length > 0)) : undefined;
+          const receiptWithRefund = item.kind === "receipt" ? data.orders.find(order => order.id === item.id && ((order.refunds?.length ?? 0) > 0 || (order.returnShippingCosts?.length ?? 0) > 0 || linkedTransfers(data, order.id).length > 0)) : undefined;
           const rowActions = item.kind === "packaging-purchase" ? <span className="subtle">Ambar Stoğu · Alım geçmişi</span> : sale || receiptWithRefund ? <button onClick={() => { const order = sale ?? receiptWithRefund; if (order) open({ type: "order-detail", order }); }}>Satışı aç</button> : item.kind === "expense"
             ? expense && expenseActions(expense)
-            : purchase ? actions({ ...item, amount: -purchase.total }, { type: "purchase-payment", purchase })
-            : actions(item, { type: "cash-payment-edit", payment: item });
+            : purchase ? actions({ ...item, amount: -purchase.total, memberId: purchase.payerId ?? item.memberId }, { type: "purchase-payment", purchase }, undefined, purchase)
+            : actions(item, { type: "cash-payment-edit", payment: item, order: data.orders.find(order => order.id === item.id) }, data.orders.find(order => order.id === item.id));
           return [dateLabel(item.date), cashLabels[item.kind], item.description || "—", getMember(data.users, item.memberId),
             money(item.amount), item.memberId !== item.actorId ? getMember(data.users, item.actorId) : "—", rowActions];
         })} /> : <Empty>Henüz kasa hareketi yok.</Empty>}
@@ -406,8 +427,32 @@ function CashPage({ data, open }: { data: Shop; open: (editor: Editor) => void }
         dateLabel(item.date), item.category, item.note || "—", getMember(data.users, item.payerId), money(item.amount),
         item.payerId !== item.actorId ? getMember(data.users, item.actorId) : "—", expenseActions(item),
       ])} /> : <Empty>Henüz gider kaydı yok.</Empty>}</Panel>
+      <FinancialCorrectionsPanel data={data} />
     </div>
   </>;
+}
+function FinancialCorrectionsPanel({ data }: { data: Shop }) {
+  const records = data.financialCorrections ?? [];
+  const labels: Record<string, string> = { "cash-edit": "Kasa kaydı düzeltildi", "cash-delete": "Hatalı kasa kaydı kaldırıldı",
+    "order-edit": "Satış düzeltildi", "order-delete": "Tahsil edilmemiş satış kaldırıldı", "order-share": "Eksik pay tamamlandı",
+    "partner-transfer-delete": "Hatalı transfer kaldırıldı", "partner-transfer-allocate": "Transfer eşleştirmesi güncellendi",
+    "purchase-payment-edit": "Stok ödeme payları düzeltildi" };
+  return <Panel title="Mali düzeltme geçmişi" meta={<span className="pill">{records.length} kayıt</span>}>
+    <p className="subtle">Düzeltmenin gerekçesi, işlem yapan kişi, eski ve yeni kayıt değiştirilemeyen geçmişte korunur.</p>
+    {records.length ? <div className="stack">{records.map(record => <details className="purchase-details" key={record.id}>
+      <summary>{labels[record.action] ?? record.action} · #{record.entityId} · {getMember(data.users,record.actorId)} · {dateLabel(record.createdAt.slice(0,10))}</summary>
+      <p>{record.reason}</p>
+      <div className="form-row">
+        <div><strong>Önce</strong><pre style={{whiteSpace:"pre-wrap",wordBreak:"break-word",maxHeight:240,overflow:"auto"}}>{JSON.stringify(record.before,null,2)}</pre></div>
+        <div><strong>Sonra</strong><pre style={{whiteSpace:"pre-wrap",wordBreak:"break-word",maxHeight:240,overflow:"auto"}}>{record.after == null ? "Kayıt kaldırıldı; eski bilgiler arşivlendi." : JSON.stringify(record.after,null,2)}</pre></div>
+      </div>
+    </details>)}</div> : <Empty>Yeni mali düzeltme kaydı yok.</Empty>}
+  </Panel>;
+}
+
+function hasCorrectedReceipt(data: Shop, orderId: number) {
+  return (data.financialCorrections ?? []).some(c => c.entityType === "receipt" && c.entityId === orderId && c.action === "cash-delete")
+    || data.audit.some(a => a.entityId === orderId && a.action === "receipt-delete");
 }
 function shiftDays(day: string, amount: number) {
   const date = new Date(day + "T00:00:00Z");
@@ -1043,6 +1088,7 @@ function SettingsPage({ shop, open }: { shop: Shop; open: (editor: Editor) => vo
       <p>Bağlantıyı alan kişiler stoktaki ürünleri, fotoğrafları ve iki platformdaki liste fiyatlarını görebilir.</p>
       <div className="actions"><button onClick={() => open({ type: "catalog-settings" })}>Kataloğu yönet</button></div>
     </Panel>
+    <AccountSecurity />
   </>;
 }
 function Reports({ month }: { month: string }) {
@@ -1118,6 +1164,9 @@ function ShareField({ users, value, required = false, name = "firstPartnerShare"
       <label>{second.name} payı (%)<input value={valid ? 100 - Number(share) : ""} readOnly /></label>
     </div>
   </fieldset>;
+}
+function CorrectionReasonField() {
+  return <label>Düzeltme gerekçesi<textarea name="correctionReason" minLength={3} maxLength={500} rows={3} required placeholder="Örneğin: yanlış tutar girilmiş; gerçek ödeme farklı." /></label>;
 }
 function SaveButton({ busy, children = "Kaydet" }: { busy: boolean; children?: ReactNode }) {
   return <div className="actions"><button className="primary" disabled={busy} type="submit">{busy ? "Kaydediliyor…" : children}</button></div>;
@@ -1406,6 +1455,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
     if (editablePackaging && plannedRecipe.length === 0 && !explicitNoPackaging) throw new Error("Bu siparişte hiç ambalaj kullanılmayacağını onayla veya malzeme seç.");
     return {
       id: orderToEdit?.id, revision: orderToEdit?.revision, sellerId: orderToEdit ? undefined : sellerId,
+      correctionReason: orderToEdit?.receiptDate ? field(data, "correctionReason").trim() : undefined,
       platform, date, reference: field(data, "reference").trim() || undefined,
       lines: baseLines.map(({ price, ...line }, index) => ({ ...line, agreedPrice: price, lotId: lines[index].lotId ? Number(lines[index].lotId) : undefined })),
       saleTotal: usesSaleTotal ? requiredMoney(saleTotal) : undefined,
@@ -1421,6 +1471,7 @@ function LinesForm({ mode, purchaseToEdit, orderToEdit, openingStock = false, sh
       {purchase ? <label>Kutu adı<input name="name" defaultValue={purchaseToEdit?.name} maxLength={120} required /></label> : <label>Platform<select name="platform" value={platform} onChange={event => setPlatform(event.target.value as Platform)}><option>Dolap</option><option>Gardrops</option></select></label>}
       <label>{purchase ? opening ? "Stok başlangıç tarihi" : "Teslim / alım tarihi" : "Satış tarihi"}<input type="date" name="date" min="2000-01-01" value={selectedDate} onChange={event => setSelectedDate(event.target.value)} required /></label>
     </div>
+    {orderToEdit?.receiptDate && <><p className="listing-note">Tahsil edilmiş satışta değişiklik mali geçmişe gerekçeli olarak kaydedilir; gerçek tahsilat kendiliğinden değişmez.</p><CorrectionReasonField /></>}
     {opening && <div className="stack">
       <MemberField label="Alımı daha önce ödeyen ortak" name="openingPayerId" users={shop.users} defaultId={purchaseToEdit?.openingPayerId ?? user.id} />
       <p className="subtle">Alış maliyeti satış kârında ve ortak hesabında kullanılır. Kasaya yeni gider eklenmez.</p>
@@ -2004,11 +2055,11 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
       return <OrderDetail order={editor.order} shop={shop} open={open} />;
     case "order-delete":
       if (linkedTransfers(shop, editor.order.id).length) return <LinkedOrderNotice transfers={linkedTransfers(shop, editor.order.id)} open={open} />;
-      if (protectedSale(editor.order)) return <p className="listing-note">Tahsilat, iade veya kargo masrafı geçmişi bulunan satış silinemez. Satış detayında ilgili muhasebe kaydını incele.</p>;
-      return <form className="form" onSubmit={event => save(event, "order-delete", () => ({ id: editor.order.id, revision: editor.order.revision }))}>
+      if (protectedSale(editor.order) || hasCorrectedReceipt(shop,editor.order.id)) return <p className="listing-note">Tahsilat, iade veya mali düzeltme geçmişi bulunan satış silinemez. Satış detayında ilgili muhasebe kaydını incele.</p>;
+      return <form className="form" onSubmit={event => save(event, "order-delete", data => ({ id: editor.order.id, revision: editor.order.revision, correctionReason: field(data,"correctionReason").trim() }))}>
         <p>{editor.order.platform} · {editor.order.reference || "#" + editor.order.id} · {money(editor.order.gross)}</p>
-        <p className="listing-note">Bu satış ve bağlı tahsilat kaydı silinecek. Satış nedeniyle stoktan çıkan ürünler ve bu siparişte kullanılan ambalaj malzemeleri geri eklenecek.</p>
-        {editor.order.receiptDate && <p>Kasadan kaldırılacak tahsilat {money(editor.order.receiptAmount ?? 0)}.</p>}
+        <p className="listing-note">Yalnızca tahsil edilmemiş hatalı satış kaldırılır. Stok ve bu siparişte kullanılan ambalaj geri eklenir; eski kayıt mali düzeltme geçmişinde korunur.</p>
+        <CorrectionReasonField />
         <div className="actions"><button className="danger" disabled={busy} type="submit">{busy ? "Siliniyor…" : "Satışı silmeyi onayla"}</button></div>
       </form>;
     case "settings":
@@ -2051,42 +2102,58 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         <SaveButton busy={busy} />
       </form>;
     case "partner-transfer-delete":
-      return <form className="form" onSubmit={event => save(event, "partner-transfer-delete", () => ({ id: editor.transfer.id }))}>
+      if (editor.transfer.allocations?.length) return <div className="stack"><p className="listing-note">Bu transfer satışlara eşleştirilmiş. Hatalı transferi düzeltmeden önce eşleştirmeleri kaldır.</p><button onClick={() => open({type:"partner-transfer-allocate",transfer:editor.transfer})}>Eşleştirmeyi düzenle</button></div>;
+      return <form className="form" onSubmit={event => save(event, "partner-transfer-delete", data => ({ id: editor.transfer.id,
+        expectedTransfer: {senderId:editor.transfer.senderId,recipientId:editor.transfer.recipientId,date:editor.transfer.date,amount:editor.transfer.amount,note:editor.transfer.note ?? ""},
+        expectedAllocations: editor.transfer.allocations ?? [], correctionReason:field(data,"correctionReason").trim() }))}>
         <p>{dateLabel(editor.transfer.date)} · {money(editor.transfer.amount)}</p>
-        <p className="listing-note">Transfer kaydı silinir ve ortaklar arası bakiye yeniden hesaplanır.</p>
-        <div className="actions"><button className="danger" disabled={busy} type="submit">{busy ? "Siliniyor…" : "Silmeyi onayla"}</button></div>
+        <p className="listing-note">Yalnız gerçekte gerçekleşmemiş hatalı transfer kaydını kaldır. Önceki ödeme tutarı ve gerekçe mali geçmişte saklanır; bakiye yeniden hesaplanır.</p>
+        <CorrectionReasonField />
+        <div className="actions"><button className="danger" disabled={busy} type="submit">{busy ? "Kaydediliyor…" : "Hatalı transferi düzelt"}</button></div>
       </form>;
     case "cash-payment-edit": {
-      const { payment } = editor;
+      const { payment,order,purchase } = editor;
       const receipt = payment.kind === "receipt";
+      if (receipt && (!order || order.refunds?.length || order.returnShippingCosts?.length || linkedTransfers(shop,order.id).length)) return <p className="listing-note">Bu tahsilatın bağımlı mali kayıtları var. Doğrudan düzeltilemez; satış detayını incele.</p>;
       return <form className="form" onSubmit={event => save(event, "cash-edit", data => ({
         id: payment.id, kind: payment.kind, date: field(data, "date"), memberId: Number(field(data, "memberId")),
         amount: receipt ? requiredMoney(field(data, "amount")) : undefined,
+        revision: receipt ? order?.revision : purchase?.revision,
+        expectedCash:{amount:payment.amount,date:payment.date,memberId:payment.memberId},
+        expectedPayments: purchase?.payments, correctionReason:field(data,"correctionReason").trim(),
       }))}>
         <div className="form-totals inline"><span>{payment.description || cashLabels[payment.kind]}</span><strong>{money(Math.abs(payment.amount))}</strong></div>
-        {receipt && <AmountField label="Hesaba geçen tutar (₺)" name="amount" value={moneyInput(payment.amount)} />}
+        {receipt && <AmountField label="Hesaba geçen gerçek tutar (₺)" name="amount" value={moneyInput(payment.amount)} />}
         <DateField label={receipt ? "Hesaba geçiş tarihi" : "Ödeme tarihi"} value={payment.date} />
         <MemberField label={receipt ? "Paranın geçtiği hesap" : "Ödeyen"} users={shop.users} defaultId={payment.memberId} name="memberId" />
-        <SaveButton busy={busy} />
+        <p className="subtle">Önceki kayıt ve gerekçe mali geçmişte korunur.</p>
+        <CorrectionReasonField />
+        <SaveButton busy={busy}>Düzeltmeyi kaydet</SaveButton>
       </form>;
     }
     case "cash-delete": {
-      const { entry } = editor;
-      const detail = entry.kind === "receipt" ? "Tahsilat siparişten kaldırılır."
-        : entry.kind === "purchase" ? "Stok alımı yeniden ödeme bekleyenlere döner."
-        : "Kayıt giderler listesinden de kaldırılır.";
-      return <form className="form" onSubmit={event => save(event, "cash-delete", () => ({ id: entry.id, kind: entry.kind }))}>
+      const { entry,order,purchase } = editor;
+      if (entry.kind === "receipt" && (!order || order.refunds?.length || order.returnShippingCosts?.length || linkedTransfers(shop,order.id).length)) return <p className="listing-note">Bu tahsilatın bağımlı mali kayıtları var. Doğrudan kaldırılamaz.</p>;
+      const detail = entry.kind === "receipt" ? "Gerçek para girişi olmuşsa bu işlemi kullanma; iade kaydet. Yalnızca hiç gerçekleşmemiş, hatalı tahsilat kaydı düzeltilebilir ve satış mali geçmişte kalır."
+        : entry.kind === "purchase" ? "Gerçekte ödenmemiş hatalı alım ödemesi düzeltilebilir; stok alımı tekrar ödeme bekleyenlere döner."
+        : "Yalnızca gerçekte oluşmamış hatalı gider kaydını düzelt.";
+      return <form className="form" onSubmit={event => save(event, "cash-delete", data => ({ id: entry.id, kind: entry.kind,
+        expectedCash:{amount:entry.amount,date:entry.date,memberId:entry.memberId}, revision:entry.kind==="receipt"?order?.revision:purchase?.revision,
+        expectedPayments:purchase?.payments,correctionReason:field(data,"correctionReason").trim() }))}>
         <p>{cashLabels[entry.kind]}{entry.description && " · " + entry.description} · {money(Math.abs(entry.amount))} · {dateLabel(entry.date)}</p>
-        <p className="listing-note">Bu kayıt kasadan silinir. {detail}</p>
-        <div className="actions"><button className="danger" disabled={busy} type="submit">{busy ? "Siliniyor…" : "Silmeyi onayla"}</button></div>
+        <p className="listing-note">{detail} Eski tutar ve gerekçe kalıcı düzeltme geçmişinde korunur.</p>
+        <CorrectionReasonField />
+        <div className="actions"><button className="danger" disabled={busy} type="submit">{busy ? "Kaydediliyor…" : "Hatalı kaydı düzelt"}</button></div>
       </form>;
     }
     case "purchase-payment":
       return <form className="form" onSubmit={event => save(event, editor.purchase.paymentDate ? "purchase-payment-edit" : "purchase-payment", data => ({
-        id: editor.purchase.id, ...paymentPayload(data, editor.purchase.total, shop.users),
+        id: editor.purchase.id, revision: editor.purchase.revision, ...paymentPayload(data, editor.purchase.total, shop.users),
+        ...(editor.purchase.paymentDate ? {expectedPayments:editor.purchase.payments,correctionReason:field(data,"correctionReason").trim()} : {}),
       }))}>
         <div className="form-totals inline"><span>{editor.purchase.name}</span><strong>{money(editor.purchase.total)}</strong></div>
         <PaymentFields users={shop.users} total={editor.purchase.total} defaultId={user.id} purchase={editor.purchase} />
+        {editor.purchase.paymentDate && <CorrectionReasonField />}
         <SaveButton busy={busy} />
       </form>;
     case "stock-loss":
@@ -2133,6 +2200,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         <DateField /><label>Not<textarea name="note" maxLength={500} rows={3} /></label><SaveButton busy={busy} />
       </form>;
     case "receipt":
+      if (editor.order.status !== "packed") return <p className="listing-note">Tahsilat kaydetmeden önce siparişi paketlendi olarak işaretle.</p>;
       return <form className="form" onSubmit={event => save(event, "receipt", data => ({
         id: editor.order.id, date: field(data, "date"), amount: requiredMoney(field(data, "amount")), recipientId: Number(field(data, "recipientId")),
       }))}>
@@ -2142,6 +2210,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         <SaveButton busy={busy} />
       </form>;
     case "order-status": {
+      if (editor.status !== "packed" && (editor.order.receiptDate != null || hasCorrectedReceipt(shop,editor.order.id))) return <p className="listing-note">Tahsilat veya tahsilat düzeltme geçmişi bulunan satış doğrudan iptal/iade edilemez. Gerçek iade için İade Kaydet işlemini kullan.</p>;
       const products = orderProducts(editor.order);
       return <form className="form" onSubmit={event => save(event, "order-status", data => ({
         id: editor.order.id, status: editor.status, date: field(data, "date"),
@@ -2177,7 +2246,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         const details = { category: field(data, "category"), amount: requiredMoney(field(data, "amount")), date: field(data, "date"),
           note: field(data, "note").trim() || undefined, firstPartnerShare: share === "" ? null : Number(share) };
         const payerId = Number(field(data, "payerId"));
-        return expense ? { ...details, id: expense.id, kind: "expense", memberId: payerId } : { ...details, payerId };
+        return expense ? { ...details, id: expense.id, kind: "expense", memberId: payerId, expectedCash:{amount:-expense.amount,date:expense.date,memberId:expense.payerId},correctionReason:field(data,"correctionReason").trim() } : { ...details, payerId };
       })}>
         <label>Kategori<select name="category" defaultValue={expense?.category} required>{categories.map(category => <option key={category}>{category}</option>)}</select></label>
         <div className="form-row"><AmountField label="Tutar (₺)" name="amount" value={expense ? moneyInput(expense.amount) : undefined} /><DateField value={expense?.date} /></div>
@@ -2185,6 +2254,7 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         <ShareField users={shop.users} value={expense?.firstPartnerShare} />
         <p className="subtle">Payı boş bırakırsan gider kasada görünür, ortaklar arası bakiyeye dahil edilmez.</p>
         <label>Not (isteğe bağlı)<textarea name="note" defaultValue={expense?.note ?? ""} rows={3} maxLength={500} /></label>
+        {expense && <CorrectionReasonField />}
         <SaveButton busy={busy} />
       </form>;
     }
@@ -2238,6 +2308,7 @@ export default function Home() {
   const [notice, setNotice] = useState("");
   const refreshSequence = useRef(0);
   const loggingOut = useRef(false);
+  const saving = useRef(false);
   const clearSession = useCallback(() => {
     refreshSequence.current += 1;
     setSession({ user: null, needsSetup: false });
@@ -2277,7 +2348,17 @@ export default function Home() {
   function open(next: Editor) {
     setEditorError("");
     setNotice("");
-    setEditor(next);
+    // Background data refreshes must not replace the financial snapshot used
+    // by an already-open correction. Capture related records at modal open.
+    if (next.type === "cash-payment-edit" || next.type === "cash-delete") {
+      const payment = next.type === "cash-payment-edit" ? next.payment : next.entry;
+      const order = next.order ?? (payment.kind === "receipt" ? shop?.orders.find(item => item.id === payment.id) : undefined);
+      const purchase = next.purchase ?? (payment.kind === "purchase" ? shop?.purchases.find(item => item.id === payment.id) : undefined);
+      setEditor(structuredClone({ ...next, order, purchase }));
+      return;
+    }
+    // Other financial editors also retain original revision, dates and shares.
+    setEditor(structuredClone(next));
   }
   async function logout() {
     if (loggingOut.current) return;
@@ -2295,12 +2376,22 @@ export default function Home() {
   }
   const save: Save = async (event, action, build) => {
     event.preventDefault();
-    if (busy) return;
+    if (saving.current || busy) return;
+    saving.current = true;
     setEditorError("");
     setBusy(true);
     try {
-      const body = build(new FormData(event.currentTarget));
-      await api(action, body);
+      let body = build(new FormData(event.currentTarget));
+      // Use the revision from the editor's opened snapshot, not a background
+      // refresh; repeating an uncertain save must retain the original intent.
+      if(body&&typeof body==="object"&&editor){
+        if(["order-status","receipt"].includes(action)&&"order" in editor&&editor.order)
+          body={...(body as Record<string,unknown>),revision:editor.order.revision};
+        if(["purchase-payment","purchase-payment-edit"].includes(action)&&"purchase" in editor&&editor.purchase)
+          body={...(body as Record<string,unknown>),revision:editor.purchase.revision};
+      }
+      if(!session?.user)throw Object.assign(new Error("Oturum açmanız gerekiyor."),{status:401});
+      await api(action, body, session.user.id);
       setEditor(null);
       const platform = ["order", "order-personal", "order-by-seller", "order-by-seller-owner-profit"].includes(action) && body && typeof body === "object" && "platform" in body ? body.platform : null;
       setNotice(platform ? "Satış kaydedildi. " + (platform === "Dolap" ? "Gardrops" : "Dolap") + " ilanındaki ürün adedini kontrol et."
@@ -2311,7 +2402,7 @@ export default function Home() {
       if (isUnauthorized(error)) clearSession();
       else setEditorError(errorMessage(error));
     }
-    finally { setBusy(false); }
+    finally { saving.current=false; setBusy(false); }
   };
   if (!session) return <main className="auth"><section className="auth-card panel"><Brand />
     {loadError ? <><p className="form-error" role="alert">{loadError}</p><button onClick={() => void refresh().catch(error => setLoadError(errorMessage(error)))}>Tekrar dene</button></> : <p className="muted" role="status">Panel yükleniyor…</p>}
