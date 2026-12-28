@@ -170,19 +170,19 @@ export function CollectionsCenter<T extends CollectionOrder>({ data, onOpenOrder
     <header className="section-header"><div><h1>Tahsilat Kontrol Merkezi</h1><p>Satış kayıtlarındaki beklenen ödemeyi, kaydedilen tahsilatları ve aranızda kontrol edilmesi gereken farkları tek yerde gör.</p></div></header>
     <div className="collection-metrics">
       <button className="metric collection-card-button" type="button" onClick={() => setFilter("packed-waiting")}>
-        <Wallet className="icon" aria-hidden="true"/><span>Paketlenmiş, tahsilat bekleyen</span><strong className="metric-value">{money(knownPacked)}</strong><small className="subtle">{packedWaiting.length} satış · {packedWaiting.filter(row=>row.expected==null).length} belirsiz</small>
+        <span className="collection-card-title"><Wallet className="icon" aria-hidden="true"/><span>Paketlenmiş, tahsilat bekleyen</span></span><strong className="metric-value">{money(knownPacked)}</strong><small className="subtle">{packedWaiting.length} satış · {packedWaiting.filter(row=>row.expected==null).length} belirsiz</small>
       </button>
       <button className="metric collection-card-button" type="button" onClick={() => setFilter("pending-forecast")}>
-        <Wallet className="icon" aria-hidden="true"/><span>Henüz paketlenecek satış tahmini</span><strong className="metric-value">{money(knownPending)}</strong><small className="subtle">{pendingWaiting.length} satış · {pendingOlder.length} kayıt {threshold}+ günlük · henüz tahsilat beklentisi değil</small>
+        <span className="collection-card-title"><Wallet className="icon" aria-hidden="true"/><span>Henüz paketlenecek satış tahmini</span></span><strong className="metric-value">{money(knownPending)}</strong><small className="subtle">{pendingWaiting.length} satış · {pendingOlder.length} kayıt {threshold}+ günlük · henüz tahsilat beklentisi değil</small>
       </button>
       <button className="metric collection-card-button" type="button" onClick={() => setFilter("aged")}>
-        <CalendarDays className="icon" aria-hidden="true"/><span>{threshold}+ gündür paketlenmiş bekleyen</span><strong className="metric-value">{money(knownOlder)}</strong><small className="subtle">{older.length} satış · satış tarihinden beri</small>
+        <span className="collection-card-title"><CalendarDays className="icon" aria-hidden="true"/><span>{threshold}+ gündür paketlenmiş bekleyen</span></span><strong className="metric-value">{money(knownOlder)}</strong><small className="subtle">{older.length} satış · satış tarihinden beri</small>
       </button>
       <button className="metric collection-card-button" type="button" onClick={() => setFilter("collected")}>
-        <CheckCircle2 className="icon" aria-hidden="true"/><span>Kayıtlı tahsilat</span><strong className="metric-value">{money(totalRecorded)}</strong><small className="subtle">{recorded.length} kayıt · iadeler öncesi</small>
+        <span className="collection-card-title"><CheckCircle2 className="icon" aria-hidden="true"/><span>Kayıtlı tahsilat</span></span><strong className="metric-value">{money(totalRecorded)}</strong><small className="subtle">{recorded.length} kayıt · iadeler öncesi</small>
       </button>
       <button className="metric collection-card-button" type="button" onClick={() => setFilter("difference")}>
-        <AlertTriangle className="icon" aria-hidden="true"/><span>Beklenen / gelen farkı</span><strong className={"metric-value"+(receiptDifference<0?" danger":"")}>{money(receiptDifference)}</strong><small className="subtle">{comparable.length} karşılaştırılabilir kayıt</small>
+        <span className="collection-card-title"><AlertTriangle className="icon" aria-hidden="true"/><span>Beklenen / gelen farkı</span></span><strong className={"metric-value"+(receiptDifference<0?" danger":"")}>{money(receiptDifference)}</strong><small className="subtle">{comparable.length} karşılaştırılabilir kayıt</small>
       </button>
     </div>
     <section className="panel stack">

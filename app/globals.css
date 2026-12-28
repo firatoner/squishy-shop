@@ -206,9 +206,12 @@ button:disabled { cursor: not-allowed; }
 }
 
 .collection-metrics { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:12px; margin-bottom:18px; }
-.collection-card-button { text-align:left; min-width:0; color:inherit; white-space:normal; align-items:start; padding:14px; }
-.collection-card-button .metric-value { overflow-wrap:anywhere; }
-.collection-card-button small { line-height:1.35; }
+.collection-card-button { display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto 1fr; align-content:start; justify-content:stretch; justify-items:start; align-items:start; gap:7px; text-align:left; min-width:0; width:100%; min-height:120px; color:inherit; white-space:normal; padding:12px; }
+.collection-card-title { display:flex; align-items:center; gap:7px; width:100%; min-width:0; min-height:34px; line-height:1.2; font-size:13px; }
+.collection-card-title > span { min-width:0; overflow-wrap:normal; }
+.collection-card-button .collection-card-title .icon { box-sizing:border-box; width:29px; height:29px; padding:6px; flex:0 0 29px; margin:0; }
+.collection-card-button .metric-value { min-width:0; max-width:100%; margin:2px 0; font-size:clamp(19px,2vw,30px); font-variant-numeric:tabular-nums; line-height:1.15; letter-spacing:-.045em; white-space:nowrap; overflow-wrap:normal; word-break:normal; }
+.collection-card-button small { line-height:1.35; min-width:0; overflow-wrap:anywhere; }
 .collection-filters { display:flex; flex-wrap:wrap; gap:7px; }
 .collection-filters button { display:flex; align-items:center; gap:5px; font-size:13px; }
 .collection-filters button .pill { font-size:11px; padding:2px 6px; }
@@ -236,8 +239,9 @@ button:disabled { cursor: not-allowed; }
 }
 @media(max-width:540px) {
   .collection-metrics { gap:7px; }
-  .collection-card-button { padding:9px; }
-  .collection-card-button .metric-value { font-size:19px; }
+  .collection-card-button { padding:9px; min-height:106px; gap:5px; }
+  .collection-card-title { min-height:30px; font-size:12px; }
+  .collection-card-button .metric-value { font-size:clamp(17px,4.8vw,21px); }
   .collection-amounts dd { font-size:14px; }
   .collection-order { padding:9px; }
   .collection-filters button { font-size:12px; }
@@ -255,3 +259,11 @@ button:disabled { cursor: not-allowed; }
 .weekly-closing-header ~ .panel.stack { grid-template-columns:minmax(0,1fr); }
 .weekly-closing-header ~ .panel details, .weekly-closing-header ~ .panel .table-wrap { min-width:0; max-width:100%; }
 .weekly-closing-header ~ .panel details .table-wrap { overflow-x:auto; }
+@media(max-width:600px) {
+  .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+  .metrics .metric .metric-value { font-size:clamp(17px,4.8vw,23px); white-space:nowrap; overflow-wrap:normal; word-break:normal; font-variant-numeric:tabular-nums; }
+  .form-row:has(> .panel) { grid-template-columns:minmax(0,1fr); }
+}
+@media(max-width:350px) {
+  .metrics, .collection-metrics { grid-template-columns:minmax(0,1fr); }
+}
