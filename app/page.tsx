@@ -5,6 +5,10 @@ import { Activity, Archive, BarChart3, Boxes, Coins, CalendarDays, Check, Downlo
 import { estimateQuote } from "@/lib/shop-quote";
 import { estimatePackagingRecipe, packagingDefaults, packagingMaterialKind } from "@/lib/shop-packaging";
 import { StockValuePage } from "./stock-value";
+import { SmartPricingPage } from "./smart-pricing";
+import { CollectionsCenter } from "./collections-center";
+import { SupplyPlanPage } from "./supply-plan";
+import { WeeklyClosingPage } from "./weekly-closing";
 import { allocate, calculatePartnership, outstandingSalePayments, type OrderRefund, type ReturnShippingCost, type PartnerTransfer, type PurchasePayment, type StockLoss } from "@/lib/shop-partnership";
 import { calculatePerformance, comparePlatforms, restockSuggestions, performanceTrend } from "@/lib/shop-performance";
 import { budgetPurchases, lastYear, stockoutDays, supplierStats, type WholesalePrice } from "@/lib/shop-planning";
@@ -65,7 +69,7 @@ type PackagingMaterial = { id: number; name: string; quantity: number; lowThresh
 type PackagingSelection = { materialId: number; quantity: number };
 type PackagingPurchase = { id: number; materialId: number; date: string; quantity: number; remaining: number; totalCost: number; remainingCost: number; payerId: number; note?: string | null };
 type PackagingAllocation = { materialId: number; lotId: number; quantity: number; cost: number; payerId: number; date: string };
-type PageName = "dashboard" | "products" | "orders" | "stock" | "stock-value" | "cash" | "partners" | "performance" | "analytics" | "platforms" | "restock" | "packaging" | "reports" | "settings" | "suppliers" | "missing";
+type PageName = "smart-pricing" | "collections" | "supply-plan" | "weekly-closing" | "dashboard" | "products" | "orders" | "stock" | "stock-value" | "cash" | "partners" | "performance" | "analytics" | "platforms" | "restock" | "packaging" | "reports" | "settings" | "suppliers" | "missing";
 type Editor =
   | { type: "product"; product?: Product }
   | { type: "product-history"; product: Product }
@@ -98,19 +102,23 @@ type Editor =
 const sections = [
   { id: "dashboard", label: "Genel Bakış", Icon: House },
   { id: "products", label: "Ürünler", Icon: Heart },
+  { id: "smart-pricing", label: "Akıllı Fiyatlandırma", Icon: Sparkles },
   { id: "orders", label: "Satışlar", Icon: ShoppingBag },
   { id: "stock", label: "Stok", Icon: Boxes },
   { id: "stock-value", label: "Stok Değeri", Icon: Coins },
   { id: "cash", label: "Kasa ve Giderler", Icon: Wallet },
+  { id: "collections", label: "Tahsilat Kontrolü", Icon: Receipt },
   { id: "partners", label: "Ortaklar", Icon: Users },
   { id: "performance", label: "Ürün Performansı", Icon: BarChart3 },
   { id: "analytics", label: "İş Analizleri", Icon: Activity },
   { id: "platforms", label: "Platform Karşılaştırması", Icon: ShoppingBag },
   { id: "restock", label: "Stok Yenileme", Icon: Boxes },
+  { id: "supply-plan", label: "Tedarik Planı", Icon: Archive },
   { id: "suppliers", label: "Tedarikçiler", Icon: Archive },
   { id: "missing", label: "Eksik Kayıtlar", Icon: Receipt },
   { id: "packaging", label: "Ambar Stoğu", Icon: Archive },
   { id: "reports", label: "Raporlar", Icon: Download },
+  { id: "weekly-closing", label: "Haftalık Kapanış", Icon: CalendarDays },
   { id: "settings", label: "Ayarlar", Icon: Settings },
 ] as const;
 const statusLabel: Record<OrderStatus, string> = {
@@ -2202,6 +2210,10 @@ function visiblePage(page: PageName, shop: Shop, user: Member, open: (editor: Ed
     case "orders": return <Orders data={shop} open={open} />;
     case "stock": return <StockPage data={shop} open={open} />;
     case "stock-value": return <StockValuePage data={shop} />;
+    case "smart-pricing": return <SmartPricingPage data={shop} defaultSellerId={user.id} />;
+    case "collections": return <CollectionsCenter data={shop} onOpenOrder={order=>open({type:"order-detail",order})} onReceipt={order=>open({type:"receipt",order})}/>;
+    case "supply-plan": return <SupplyPlanPage data={shop} today={today()} />;
+    case "weekly-closing": return <WeeklyClosingPage data={shop} onOpenOrder={id=>{const order=shop.orders.find(item=>item.id===id);if(order)open({type:"order-detail",order});}} />;
     case "cash": return <CashPage data={shop} open={open} />;
     case "partners": return <PartnersPage data={shop} user={user} open={open} />;
     case "performance": return <PerformancePage data={shop} />;

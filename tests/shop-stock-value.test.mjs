@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { calculateSmartPrice, pricingRateEvidence, remainingProductCost } from "../lib/shop-smart-pricing.ts";
 import { packagingDefaults, estimatePackagingRecipe, estimateSellerPackagingDefaults } from "../lib/shop-packaging.ts";
 import { calculateStockValue, historicalStockRates, stockReceiptHistory } from "../lib/shop-stock-value.ts";
 const data = {
@@ -165,4 +166,43 @@ test("per-seller packaging costs aggregate product and partner projections consi
  assert.equal(result.partnerScenarios.Gardrops.reconciliationDifference,0);
  assert.equal(result.partnerScenarios.Gardrops.estimatedNet,result.projections.Gardrops.net);
  assert.equal(result.ownerProjections[0].platforms.Gardrops.profit,15400);
+});
+
+test("cost-based price floors cover expenses and target net profit or margin",()=>{
+ const base={cost:14500,packing:1000,deductionRate:25,shippingRate:5,offer:45000};
+ const fixed=calculateSmartPrice({...base,goal:{kind:"profit",amount:10000}});
+ assert.equal(fixed.breakEven,22200);
+ assert.equal(fixed.targetPrice,36500);
+ assert.equal(fixed.targetEstimate.meetsGoal,true);
+ assert.equal(fixed.offerEstimate.receipt,33750);
+ assert.equal(fixed.offerEstimate.externalShipping,2250);
+ assert.equal(fixed.offerEstimate.profit,16000);
+ assert.equal(calculateSmartPrice({...base,goal:{kind:"margin",percent:30}}).targetPrice,38800);
+ assert.equal(calculateSmartPrice({...base,goal:{kind:"margin",percent:70}}).targetPrice,null);
+ assert.equal(calculateSmartPrice({...base,goal:{kind:"margin",percent:70}}).reason,"margin-impossible");
+ assert.equal(calculateSmartPrice({...base,deductionRate:null,goal:{kind:"profit",amount:10000}}).targetPrice,null);
+ assert.equal(calculateSmartPrice({...base,deductionRate:95,goal:{kind:"profit",amount:10000}}).breakEven,null);
+});
+test("pricing evidence chooses product over platform only with enough valid receipts and dates",()=>{
+ const fixture=structuredClone(data);
+ fixture.orders=[
+  {platform:"Dolap",status:"packed",gross:20000,receiptAmount:15000,receiptDate:"2026-01-01",shipping:0,netAfterShipping:15000,lines:[{productId:1,quantity:1,agreedPrice:20000}]},
+  {platform:"Dolap",status:"packed",gross:20000,receiptAmount:15000,receiptDate:"2026-01-02",shipping:0,netAfterShipping:15000,lines:[{productId:1,quantity:1,agreedPrice:20000}]},
+  {platform:"Dolap",status:"packed",gross:20000,receiptAmount:10000,receiptDate:"2026-01-03",shipping:0,netAfterShipping:10000,lines:[{productId:2,quantity:1,agreedPrice:20000}]},
+  {platform:"Dolap",status:"packed",gross:20000,receiptAmount:1,receiptDate:"2026-01-09",shipping:0,refunds:[{}],lines:[{productId:1,quantity:1,agreedPrice:20000}]}
+ ];
+ const product=pricingRateEvidence(fixture,1).Dolap;
+ assert.equal(product.source,"product");
+ assert.equal(product.count,2);
+ assert.equal(product.from,"2026-01-01");
+ assert.equal(product.through,"2026-01-02");
+ assert.equal(product.deductionRate,25);
+ const sparse=pricingRateEvidence(fixture,2).Dolap;
+ assert.equal(sparse.source,"platform");
+ assert.equal(sparse.productCount,1);
+ assert.equal(sparse.count,3);
+ assert.equal(sparse.through,"2026-01-03");
+ assert.equal(pricingRateEvidence(fixture,null).Gardrops.source,"unknown");
+ assert.deepEqual(remainingProductCost(fixture,1),{units:2,average:10000,min:10000,max:10000});
+ assert.equal(remainingProductCost(fixture,null).average,null);
 });
