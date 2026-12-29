@@ -240,11 +240,11 @@ function mutation(action: string, input: Input) {
     }
     case "order-status": {
       const status = input.status;
-      if (status !== "packed" && status !== "cancelled" && status !== "returned") fail("Sipariş durumu geçersiz.");
+      if (status !== "pending" && status !== "packed" && status !== "cancelled" && status !== "returned") fail("Sipariş durumu geçersiz.");
       if (input.sellable !== undefined && typeof input.sellable !== "boolean") fail("İade stok seçimi geçersiz.");
       const returns = input.returns === undefined ? undefined :
         uniqueProducts(list(input.returns, (line) => ({ productId: id(line.productId), quantity: quantity(line.quantity) }), 0));
-      return { id: id(input.id), revision:integer(input.revision,"Kayıt sürümü",0,2_147_483_647), status, date: date(input.date), sellable: input.sellable, returns, ...(status !== "packed" ? returnShippingFields(input) : {}) };
+      return { id: id(input.id), revision:integer(input.revision,"Kayıt sürümü",0,2_147_483_647), status, date: date(input.date), sellable: input.sellable, returns, ...((status === "cancelled" || status === "returned") ? returnShippingFields(input) : {}) };
     }
     case "order-refund": {
       const lines = uniqueProducts(list(input.lines, line => {

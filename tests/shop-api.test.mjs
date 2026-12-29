@@ -92,6 +92,11 @@ test("protects state, mutations, and CSV with individual app sessions", async ()
   assert.equal(writes.at(-1).returnShippingAmount, 5099);
   assert.equal(writes.at(-1).returnShippingPayerId, 2);
   assert.equal(writes.at(-1).returnShippingShare, 50);
+  const unpacks = { id: 5, revision: 2, status: "pending", date: "2026-11-15" };
+  assert.equal((await call("order-status", { cookie: secondCookie, body: unpacks })).status, 200);
+  assert.equal(writes.at(-1).status, "pending");
+  assert.equal(writes.at(-1).revision, 2);
+  assert.equal((await call("order-status", { cookie: secondCookie, body: { ...unpacks, revision: undefined } })).status, 400);
   assert.equal((await call("purchase", { cookie: actualFirstCookie, body: { name: "Koli", date: "2026-11-15", total: 2,
     lines: [{ productId: 1, quantity: 1, unitCost: 1 }] } })).status, 400);
 

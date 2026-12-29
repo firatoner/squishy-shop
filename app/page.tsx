@@ -101,7 +101,7 @@ type Editor =
   | { type: "packaging-material"; material?: PackagingMaterial }
   | { type: "packaging-move"; material: PackagingMaterial }
   | { type: "packaging-purchase"; material?: PackagingMaterial }
-  | { type: "order-status"; order: Order; status: "packed" | "cancelled" | "returned" };
+  | { type: "order-status"; order: Order; status: "pending" | "packed" | "cancelled" | "returned" };
 
 const sections = [
   { id: "dashboard", label: "Genel Bakış", Icon: House },
@@ -245,6 +245,7 @@ function OrderActions({ order, open, compact = false, linked = false }: { order:
   if (linked) return <div className="actions"><span className="pill warning">Transferle eşleşmiş</span><button onClick={() => open({ type: "order-detail", order })}>Detay</button></div>;
   return <div className="actions">
     {order.status === "pending" && <button className="primary" onClick={() => open({ type: "order-status", order, status: "packed" })}>Paketlendi</button>}
+    {order.status === "packed" && !protectedSale(order) && <button onClick={() => open({ type: "order-status", order, status: "pending" })}>Paketlemeyi geri al</button>}
     {!compact && order.status === "packed" && order.receiptDate === null && <button onClick={() => open({ type: "receipt", order })}>Tahsilat gir</button>}
     {!compact && order.status === "pending" && order.receiptDate === null && <span className="subtle">Tahsilat için önce paketle</span>}
     {!compact && active && !order.refunds?.length && <button onClick={() => open({ type: "order-edit", order })}>Düzenle</button>}
@@ -434,7 +435,7 @@ function CashPage({ data, open }: { data: Shop; open: (editor: Editor) => void }
 function FinancialCorrectionsPanel({ data }: { data: Shop }) {
   const records = data.financialCorrections ?? [];
   const labels: Record<string, string> = { "cash-edit": "Kasa kaydı düzeltildi", "cash-delete": "Hatalı kasa kaydı kaldırıldı",
-    "order-edit": "Satış düzeltildi", "order-delete": "Tahsil edilmemiş satış kaldırıldı", "order-share": "Eksik pay tamamlandı",
+    "order-status": "Paketleme geri alındı", "order-edit": "Satış düzeltildi", "order-delete": "Tahsil edilmemiş satış kaldırıldı", "order-share": "Eksik pay tamamlandı",
     "partner-transfer-delete": "Hatalı transfer kaldırıldı", "partner-transfer-allocate": "Transfer eşleştirmesi güncellendi",
     "purchase-payment-edit": "Stok ödeme payları düzeltildi" };
   return <Panel title="Mali düzeltme geçmişi" meta={<span className="pill">{records.length} kayıt</span>}>
@@ -2023,7 +2024,7 @@ function getTitle(editor: Editor) {
     case "partner-transfer-delete": return "Transferi sil";
     case "partner-transfer-allocate": return "Mevcut transferi satışlarla eşleştir";
     case "settings": return "Varsayılan paketlemeyi düzenle";
-    case "order-status": return { packed: "Paketlemeyi tamamla", cancelled: "Siparişi iptal et", returned: "İade kaydet" }[editor.status];
+    case "order-status": return { pending: "Paketlemeyi geri al", packed: "Paketlemeyi tamamla", cancelled: "Siparişi iptal et", returned: "İade kaydet" }[editor.status];
   }
 }
 function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; shop: Shop; user: Member; busy: boolean; save: Save; open: (editor: Editor) => void }) {
@@ -2210,16 +2211,18 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
         <SaveButton busy={busy} />
       </form>;
     case "order-status": {
-      if (editor.status !== "packed" && (editor.order.receiptDate != null || hasCorrectedReceipt(shop,editor.order.id))) return <p className="listing-note">Tahsilat veya tahsilat düzeltme geçmişi bulunan satış doğrudan iptal/iade edilemez. Gerçek iade için İade Kaydet işlemini kullan.</p>;
+      if (editor.status === "pending" && (protectedSale(editor.order) || hasCorrectedReceipt(shop,editor.order.id))) return <p className="listing-note">Mali geçmişi olan siparişin paketlemesi geri alınamaz.</p>;
+      if ((editor.status === "cancelled" || editor.status === "returned") && (editor.order.receiptDate != null || hasCorrectedReceipt(shop,editor.order.id))) return <p className="listing-note">Tahsilat veya tahsilat düzeltme geçmişi bulunan satış doğrudan iptal/iade edilemez. Gerçek iade için İade Kaydet işlemini kullan.</p>;
       const products = orderProducts(editor.order);
       return <form className="form" onSubmit={event => save(event, "order-status", data => ({
         id: editor.order.id, status: editor.status, date: field(data, "date"),
         returns: editor.status === "returned" ? products.map(product => ({
           productId: product.productId, quantity: Number(field(data, "return-" + product.productId)),
         })).filter(product => product.quantity > 0) : undefined,
-        ...(editor.status !== "packed" ? returnShippingPayload(data) : {}),
+        ...((editor.status === "returned" || editor.status === "cancelled") ? returnShippingPayload(data) : {}),
       }))}>
         <p>{editor.order.platform} · {editor.order.reference || "#" + editor.order.id}</p>
+        {editor.status === "pending" && <p className="listing-note">Yalnızca paketleme yanlışlıkla işaretlendiyse onayla. Kullanılmamış ambalajlar stoğa döner; satış ve ürün stoğu değişmez.</p>}
         {editor.status === "cancelled" && <p className="listing-note">İşlemi onayladığında sipariş iptal edilir ve ürünler stoğa geri eklenir.</p>}
         {editor.status === "packed" && editor.order.packagingSelection !== undefined && <PackagingPackPreview order={editor.order} shop={shop} />}
         {editor.status === "packed" && editor.order.packagingSelection === undefined && <div className="listing-note">
@@ -2233,9 +2236,9 @@ function EditorBody({ editor, shop, user, busy, save, open }: { editor: Editor; 
             <input name={"return-" + product.productId} type="number" inputMode="numeric" min={0} max={product.quantity} step={1} defaultValue={0} required />
           </label>)}
         </fieldset>}
-        {!(editor.status === "packed" && editor.order.packagingSelection !== undefined) && <DateField label={editor.status === "returned" ? "İade tarihi" : editor.status === "cancelled" ? "İptal tarihi" : "Paketleme tarihi"} />}
-        {editor.status !== "packed" && <ReturnShippingFields order={editor.order} users={shop.users} />}
-        <SaveButton busy={busy}>{editor.status === "cancelled" ? "İptali onayla" : "Kaydet"}</SaveButton>
+        {!(editor.status === "packed" && editor.order.packagingSelection !== undefined) && <DateField label={editor.status === "returned" ? "İade tarihi" : editor.status === "cancelled" ? "İptal tarihi" : editor.status === "pending" ? "Geri alma tarihi" : "Paketleme tarihi"} />}
+        {(editor.status === "cancelled" || editor.status === "returned") && <ReturnShippingFields order={editor.order} users={shop.users} />}
+        <SaveButton busy={busy}>{editor.status === "cancelled" ? "İptali onayla" : editor.status === "pending" ? "Paketlemeyi geri al" : "Kaydet"}</SaveButton>
       </form>;
     }
     case "expense": {
